@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+build/
+dist/
+*.spec
+ffmpeg.exe
+User_Guide.odt
+app with menu bar.py
+tests/output/
+tests/test files/
