@@ -160,7 +160,7 @@ def test_process_media_file_podcast_defaults(mock_popen):
     mock_popen.return_value = _mock_popen_proc(returncode=0, stderr="")
 
     ok, out_path = process_media_file(
-        input_path=r"C:\Videos\episode1.mp4",
+        input_path=os.path.join("Videos", "episode1.mp4"),
         output_dir="",
         output_format="MP3 (320 kbps)",
         lufs_preset="Podcast (-16 LUFS)",
@@ -170,7 +170,7 @@ def test_process_media_file_podcast_defaults(mock_popen):
 
     assert ok is True
     assert out_path == os.path.join(
-        r"C:\Videos", "episode1_mp3_320k_16lufs_mono_trimmed.mp3"
+        "Videos", "episode1_mp3_320k_16lufs_mono_trimmed.mp3"
     )
 
     called_cmd = mock_popen.call_args[0][0]
