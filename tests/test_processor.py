@@ -20,7 +20,8 @@ from processor import (
 def test_get_ffmpeg_path_prefers_local_binary():
     with patch("os.path.exists", return_value=True):
         path = get_ffmpeg_path()
-        assert path.endswith("ffmpeg.exe")
+        expected_bin = "ffmpeg.exe" if sys.platform == "win32" else "ffmpeg"
+        assert path.endswith(expected_bin)
 
 
 def test_get_ffmpeg_path_falls_back_to_system_path():
@@ -120,8 +121,10 @@ def test_build_expected_output_path_strips_existing_tag_before_rebuilding(mock_r
     )
 
     expected = build_expected_output_path(
-        input_path=r"C:\Videos\Teaser_mp3_192k_16lufs_mono_trimmed_fi1.0s_fo2.0s.mp3",
-        output_dir=r"D:\Exports",
+        input_path=os.path.join(
+            "Videos", "Teaser_mp3_192k_16lufs_mono_trimmed_fi1.0s_fo2.0s.mp3"
+        ),
+        output_dir="Exports",
         output_format="MP3 (Match Source Bitrate)",
         lufs_preset="Podcast (-16 LUFS)",
         trim_silence=True,
@@ -131,7 +134,7 @@ def test_build_expected_output_path_strips_existing_tag_before_rebuilding(mock_r
     )
 
     assert expected == os.path.join(
-        r"D:\Exports", "Teaser_mp3_192k_16lufs_mono_trimmed_fi0.5s_fo1.5s.mp3"
+        "Exports", "Teaser_mp3_192k_16lufs_mono_trimmed_fi0.5s_fo1.5s.mp3"
     )
 
 
@@ -193,8 +196,8 @@ def test_process_media_file_match_source_bitrate(mock_run, mock_popen):
     mock_popen.return_value = _mock_popen_proc(returncode=0, stderr="")
 
     ok, out_path = process_media_file(
-        input_path=r"C:\Videos\interview.mkv",
-        output_dir=r"C:\Exports",
+        input_path=os.path.join("Videos", "interview.mkv"),
+        output_dir="Exports",
         output_format="MP3 (Match Source Bitrate)",
         lufs_preset="YouTube / Video (-14 LUFS)",
         trim_silence=False,
@@ -203,7 +206,7 @@ def test_process_media_file_match_source_bitrate(mock_run, mock_popen):
 
     assert ok is True
     assert out_path == os.path.join(
-        r"C:\Exports", "interview_mp3_192k_14lufs_stereo.mp3"
+        "Exports", "interview_mp3_192k_14lufs_stereo.mp3"
     )
     mock_run.assert_called_once()
     mock_popen.assert_called_once()
@@ -239,19 +242,30 @@ def test_process_media_file_lossless_wav_no_filters(mock_popen):
     "input_path, output_dir, expected_output",
     [
         (
-            r"C:\My Podcasts\Season 1\Rob's Episode #1 (Final).mp4",
+            os.path.join("My Podcasts", "Season 1", "Rob's Episode #1 (Final).mp4"),
             "",
-            r"C:\My Podcasts\Season 1\Rob's Episode #1 (Final)_mp3_320k_16lufs_mono_trimmed.mp3",
+            os.path.join(
+                "My Podcasts",
+                "Season 1",
+                "Rob's Episode #1 (Final)_mp3_320k_16lufs_mono_trimmed.mp3",
+            ),
         ),
         (
-            r"C:\Videos\🎙️ Live Q&A — Ep. 42!.mkv",
-            r"D:\Exported Audio\2026 Batch",
-            r"D:\Exported Audio\2026 Batch\🎙️ Live Q&A — Ep. 42!_mp3_320k_16lufs_mono_trimmed.mp3",
+            os.path.join("Videos", "🎙️ Live Q&A — Ep. 42!.mkv"),
+            os.path.join("Exported Audio", "2026 Batch"),
+            os.path.join(
+                "Exported Audio",
+                "2026 Batch",
+                "🎙️ Live Q&A — Ep. 42!_mp3_320k_16lufs_mono_trimmed.mp3",
+            ),
         ),
         (
-            r"C:\Vidéos\Entrevue_Montréal_v1.2.final.mov",
+            os.path.join("Vidéos", "Entrevue_Montréal_v1.2.final.mov"),
             "",
-            r"C:\Vidéos\Entrevue_Montréal_v1.2.final_mp3_320k_16lufs_mono_trimmed.mp3",
+            os.path.join(
+                "Vidéos",
+                "Entrevue_Montréal_v1.2.final_mp3_320k_16lufs_mono_trimmed.mp3",
+            ),
         ),
     ],
 )
