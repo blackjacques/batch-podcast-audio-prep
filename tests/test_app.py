@@ -1,5 +1,6 @@
 import threading
-import os 
+import os
+import sys
 import pytest
 from unittest.mock import MagicMock, patch
 from app import PodcastPrepApp
@@ -288,3 +289,23 @@ def test_process_worker_stops_mid_batch_on_cancel_and_keeps_finished_files(mock_
         hover_color=app.default_btn_hover,
         command=app.start_batch,
     )
+
+def test_show_help_dialog_macos():
+    """Verify show_help_dialog invokes macOS 'open' command when running on darwin."""
+    with (
+        patch.object(sys, "platform", "darwin"),
+        patch("app.os.path.exists", return_value=True),
+        patch("app.subprocess.run") as mock_run,
+        patch("app.messagebox.showerror") as mock_error,
+    ):
+        PodcastPrepApp.show_help_dialog(MagicMock())
+
+        mock_error.assert_not_called()
+        mock_run.assert_called_once()
+        args, kwargs = mock_run.call_args
+        assert args[0][0] == "open"
+        assert args[0][1].endswith("User_Guide.pdf")
+        assert kwargs.get("check") is False
+
+
+
