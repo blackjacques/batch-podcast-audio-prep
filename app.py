@@ -595,7 +595,7 @@ class PodcastPrepApp(ctk.CTk, TkinterDnD.DnDWrapper):
             if sys.platform == "win32":
                 os.startfile(pdf_path)
             elif sys.platform == "darwin":
-                subprocess.run(["open", pdf_path], check=Fase)
+                subprocess.run(["open", pdf_path], check=False)
             else:
                 subprocess.run(["xdg-open", pdf_path], check=False)
         except Exception as exc:
