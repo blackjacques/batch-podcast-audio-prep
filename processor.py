@@ -1,6 +1,7 @@
 import os
 import re
 import subprocess
+import threading
 import sys
 
 # --- Shared Naming Constants ---
@@ -22,6 +23,52 @@ TRIMMED_TAG = "trimmed"
 
 FADE_IN_TAG_PREFIX = "fi"
 FADE_OUT_TAG_PREFIX = "fo"
+
+LONG_FILE_THRESHOLD_SEC = 45 * 60  # 45 minutes (~1.5-2 GB max RAM for areverse)
+
+def strip_existing_settings_tag(stem: str) -> str:
+    """Remove any previously appended settings suffix from a filename stem cleanly."""
+    parts = stem.split("_")
+    idx = len(parts) - 1
+
+    # 1. Optional collision counter (_2, _3)
+    if idx >= 1 and parts[idx].isdigit():
+        idx -= 1
+    # 2. Optional fade-out (_fo2.0s)
+    if idx >= 1 and re.fullmatch(r"fo\d+(?:\.\d+)?s", parts[idx], re.IGNORECASE):
+        idx -= 1
+    # 3. Optional fade-in (_fi1.5s)
+    if idx >= 1 and re.fullmatch(r"fi\d+(?:\.\d+)?s", parts[idx], re.IGNORECASE):
+        idx -= 1
+    # 4. Optional silence tag (_trimmed or _trimall1.0s)
+    if idx >= 1 and (
+        parts[idx].lower() == "trimmed"
+        or re.fullmatch(r"trimall\d+(?:\.\d+)?s", parts[idx], re.IGNORECASE)
+    ):
+        idx -= 1
+    # 5. Required channel tag (_mono or _stereo)
+    if idx >= 1 and parts[idx].lower() in ("mono", "stereo"):
+        idx -= 1
+    else:
+        return stem
+    # 6. Required loudness tag (_16lufs or _nolufs)
+    if idx >= 1 and re.fullmatch(r"(?:\d+lufs|nolufs)", parts[idx], re.IGNORECASE):
+        idx -= 1
+    else:
+        return stem
+    # 7. Required format tag (_wav, _flac, or _mp3 / _mp3_320k)
+    if (
+        idx >= 1
+        and re.fullmatch(r"\d+k", parts[idx], re.IGNORECASE)
+        and parts[idx - 1].lower() == FORMAT_TAGS["MP3"]
+    ):
+        idx -= 2
+    elif idx >= 1 and parts[idx].lower() in FORMAT_TAGS.values():
+        idx -= 1
+    else:
+        return stem
+
+    return "_".join(parts[: idx + 1]) if idx >= 0 else stem
 
 def get_ffmpeg_path() -> str:
     """Resolve the bundled ffmpeg binary path for both PyInstaller and dev runs."""
@@ -76,51 +123,51 @@ def get_source_bitrate_kbps(ffmpeg_bin: str, input_path: str) -> str:
 def build_settings_tag(
     output_format: str,
     lufs_preset: str,
-    trim_silence: bool,
-    downmix_mono: bool,
+    trim_silence: bool = True,
+    downmix_mono: bool = True,
     fade_in_sec: float = 0.0,
     fade_out_sec: float = 0.0,
-    resolved_bitrate: str = "",
+    resolved_bitrate: str | None = None,
+    silence_mode: str | None = None,
+    max_pause_sec: float = 1.0,
 ) -> str:
-    """Build a descriptive filename tag from selected settings (e.g., '_mp3_192k_16lufs_mono_trimmed')."""
-    parts = []
-
-    if output_format.startswith("MP3"):
-        rate = resolved_bitrate or ("320k" if "320" in output_format else "192k")
-        parts.append(f"{FORMAT_TAGS['MP3']}_{rate}")
+    """Build a descriptive filename suffix reflecting the active encoding settings."""
+    if silence_mode is None:
+        effective_silence_mode = "Leading & Trailing" if trim_silence else "Off"
     else:
-        parts.append(FORMAT_TAGS[output_format])
+        effective_silence_mode = silence_mode
 
-    _, lufs_token = LUFS_TAGS.get(lufs_preset, (None, "nolufs"))
-    parts.append(lufs_token)
+    if "320" in output_format:
+        fmt_tag = "mp3_320k"
+    elif "192" in output_format:
+        fmt_tag = "mp3_192k"
+    elif "Match Source" in output_format:
+        fmt_tag = f"mp3_{resolved_bitrate}" if resolved_bitrate else "mp3"
+    elif "WAV" in output_format:
+        fmt_tag = "wav"
+    elif "FLAC" in output_format:
+        fmt_tag = "flac"
+    else:
+        fmt_tag = "audio"
+    if resolved_bitrate and "Match Source" in output_format:
+        fmt_tag = f"mp3_{resolved_bitrate}"
 
-    parts.append(CHANNEL_TAGS[downmix_mono])
+    _, lufs_tag = LUFS_TAGS.get(lufs_preset, (None, "nolufs"))
+    channel_tag = "mono" if downmix_mono else "stereo"
 
-    if trim_silence:
-        parts.append(TRIMMED_TAG)
+    parts = [f"_{fmt_tag}", lufs_tag, channel_tag]
+
+    if effective_silence_mode == "Leading & Trailing":
+        parts.append("trimmed")
+    elif effective_silence_mode == "All Spaces":
+        parts.append(f"trimall{max_pause_sec:.1f}s")
 
     if fade_in_sec > 0:
-        parts.append(f"{FADE_IN_TAG_PREFIX}{fade_in_sec:.1f}s")
-
+        parts.append(f"fi{fade_in_sec:.1f}s")
     if fade_out_sec > 0:
-        parts.append(f"{FADE_OUT_TAG_PREFIX}{fade_out_sec:.1f}s")
+        parts.append(f"fo{fade_out_sec:.1f}s")
 
-    return "_" + "_".join(parts)
-
-
-def strip_existing_settings_tag(base_name: str) -> str:
-    """Remove any existing '_<settings>' suffix (and optional _2/_3) to prevent doubled filenames."""
-    lufs_tokens = "|".join(re.escape(tag) for _, tag in LUFS_TAGS.values())
-    channel_tokens = "|".join(re.escape(tag) for tag in CHANNEL_TAGS.values())
-    fmt_pattern = rf"(?:{re.escape(FORMAT_TAGS['MP3'])}_\d+k|{re.escape(FORMAT_TAGS['WAV (Lossless)'])}|{re.escape(FORMAT_TAGS['FLAC (Lossless)'])})"
-    fade_in_pattern = rf"(?:_{re.escape(FADE_IN_TAG_PREFIX)}\d+(?:\.\d+)?s)?"
-    fade_out_pattern = rf"(?:_{re.escape(FADE_OUT_TAG_PREFIX)}\d+(?:\.\d+)?s)?"
-
-    pattern = (
-        rf"_{fmt_pattern}_(?:{lufs_tokens})_(?:{channel_tokens})"
-        rf"(?:_{re.escape(TRIMMED_TAG)})?{fade_in_pattern}{fade_out_pattern}(?:_\d+)?$"
-    )
-    return re.sub(pattern, "", base_name)
+    return "_".join(parts)
 
 
 def get_unique_output_path(base_output_path: str, overwrite: bool = True) -> str:
@@ -153,25 +200,43 @@ def _resolve_format_and_codec(
     else:
         return ".flac", "", ["-c:a", "flac"]
 
+def _get_media_duration_sec(ffmpeg_bin: str, input_path: str) -> float | None:
+    """Return total media duration in seconds by inspecting FFmpeg stderr header."""
+    try:
+        res = subprocess.run(
+            [ffmpeg_bin, "-i", input_path],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            startupinfo=_get_hidden_startupinfo(),
+        )
+        match = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", res.stderr or "")
+        if match:
+            hours, mins, secs = float(match.group(1)), float(match.group(2)), float(match.group(3))
+            return hours * 3600 + mins * 60 + secs
+    except Exception:
+        pass
+    return None
 
 def build_expected_output_path(
     input_path: str,
     output_dir: str,
     output_format: str,
     lufs_preset: str,
-    trim_silence: bool,
-    downmix_mono: bool,
+    trim_silence: bool = True,
+    downmix_mono: bool = True,
     fade_in_sec: float = 0.0,
     fade_out_sec: float = 0.0,
+    silence_mode: str | None = None,
+    max_pause_sec: float = 1.0,
 ) -> str:
-    """Compute the exact target output path (before _2/_3 numbering) for collision checks."""
     ffmpeg_bin = get_ffmpeg_path()
-    ext, resolved_bitrate, _ = _resolve_format_and_codec(ffmpeg_bin, input_path, output_format)
-
+    ext, resolved_bitrate, _ = _resolve_format_and_codec(
+        ffmpeg_bin, input_path, output_format
+    )
     raw_base = os.path.splitext(os.path.basename(input_path))[0]
     base_name = strip_existing_settings_tag(raw_base)
     target_folder = output_dir if output_dir else os.path.dirname(input_path)
-
     settings_tag = build_settings_tag(
         output_format=output_format,
         lufs_preset=lufs_preset,
@@ -180,6 +245,8 @@ def build_expected_output_path(
         fade_in_sec=fade_in_sec,
         fade_out_sec=fade_out_sec,
         resolved_bitrate=resolved_bitrate,
+        silence_mode=silence_mode,
+        max_pause_sec=max_pause_sec,
     )
     return os.path.join(target_folder, f"{base_name}{settings_tag}{ext}")
 
@@ -189,18 +256,28 @@ def process_media_file(
     output_dir: str,
     output_format: str,
     lufs_preset: str,
-    trim_silence: bool,
-    downmix_mono: bool,
+    trim_silence: bool = True,
+    downmix_mono: bool = True,
     fade_in_sec: float = 0.0,
     fade_out_sec: float = 0.0,
     overwrite: bool = True,
     cancel_event=None,
     on_process_start=None,
+    on_status=None,
+    on_progress=None,
+    silence_mode: str | None = None,
+    max_pause_sec: float = 1.0,
 ) -> tuple[bool, str]:
     """
     Process a single audio/video file using FFmpeg.
     Returns (success: bool, message_or_output_path: str).
     """
+    # Resolve effective silence mode (supports legacy trim_silence bool as well as new modes)
+    if silence_mode is None:
+        effective_silence_mode = "Leading & Trailing" if trim_silence else "Off"
+    else:
+        effective_silence_mode = silence_mode
+
     ffmpeg_bin = get_ffmpeg_path()
     ext, resolved_bitrate, codec_args = _resolve_format_and_codec(
         ffmpeg_bin, input_path, output_format
@@ -213,23 +290,53 @@ def process_media_file(
     settings_tag = build_settings_tag(
         output_format=output_format,
         lufs_preset=lufs_preset,
-        trim_silence=trim_silence,
+        trim_silence=(effective_silence_mode != "Off"),
         downmix_mono=downmix_mono,
         fade_in_sec=fade_in_sec,
         fade_out_sec=fade_out_sec,
         resolved_bitrate=resolved_bitrate,
+        silence_mode=effective_silence_mode,
+        max_pause_sec=max_pause_sec,
     )
     output_path = get_unique_output_path(
         os.path.join(target_folder, f"{base_name}{settings_tag}{ext}"),
         overwrite=overwrite,
     )
 
+    # Probe duration when needed (long-file silence guard, streaming fade-out, or progress %)
+    needs_duration = (
+        (effective_silence_mode == "Leading & Trailing")
+        or (fade_out_sec > 0)
+        or (on_progress is not None)
+    )
+    duration_sec = _get_media_duration_sec(ffmpeg_bin, input_path) if needs_duration else None
+    is_long_file = duration_sec is not None and duration_sec > LONG_FILE_THRESHOLD_SEC
+
     # Build audio filter chain
     filters = []
 
-    if trim_silence:
-        trim_rule = "silenceremove=start_periods=1:start_duration=0.2:start_threshold=-50dB"
-        filters.append(f"{trim_rule},areverse,{trim_rule},areverse")
+    if effective_silence_mode == "Leading & Trailing":
+        if is_long_file:
+            if on_status is not None:
+                on_status(
+                    f"Long file (>45m) detected for {os.path.basename(input_path)} — "
+                    "using memory-safe 2.0s silence trim."
+                )
+            # Zero-RAM streaming trim for >45 min files (avoids OOM on multi-hour audio)
+            filters.append(
+                "silenceremove=start_periods=1:start_duration=0.2:start_threshold=-50dB:"
+                "stop_periods=-1:stop_duration=2.0:stop_threshold=-50dB"
+            )
+        else:
+            # Exact leading & trailing dead-air removal for standard files (<= 45 min)
+            trim_rule = "silenceremove=start_periods=1:start_duration=0.2:start_threshold=-50dB"
+            filters.append(f"{trim_rule},areverse,{trim_rule},areverse")
+    elif effective_silence_mode == "All Spaces":
+        # Streaming pause truncation (0.5s–2.0s max pause) — always zero-RAM
+        filters.append(
+            f"silenceremove=start_periods=1:start_duration=0.2:start_threshold=-50dB:"
+            f"stop_periods=-1:stop_duration={max_pause_sec:.1f}:stop_threshold=-50dB"
+        )
 
     target_i, _ = LUFS_TAGS.get(lufs_preset, (None, "nolufs"))
     if target_i is not None:
@@ -239,9 +346,13 @@ def process_media_file(
         filters.append(f"afade=t=in:st=0:d={fade_in_sec:.1f}")
 
     if fade_out_sec > 0:
-        filters.append(f"areverse,afade=t=in:st=0:d={fade_out_sec:.1f},areverse")
+        if duration_sec is not None and duration_sec > fade_out_sec:
+            fade_start = max(0.0, duration_sec - fade_out_sec)
+            filters.append(f"afade=t=out:st={fade_start:.2f}:d={fade_out_sec:.1f}")
+        else:
+            filters.append(f"areverse,afade=t=in:st=0:d={fade_out_sec:.1f},areverse")
 
-    cmd = [ffmpeg_bin, "-y", "-i", input_path, "-vn"]
+    cmd = [ffmpeg_bin, "-y", "-nostats", "-progress", "pipe:1", "-i", input_path, "-vn"]
 
     if filters:
         cmd.extend(["-af", ",".join(filters)])
@@ -264,7 +375,37 @@ def process_media_file(
         if on_process_start is not None:
             on_process_start(proc)
 
-        _, stderr_out = proc.communicate()
+        stderr_chunks = []
+
+        def _drain_stderr():
+            if proc.stderr is not None:
+                chunk = proc.stderr.read()
+                if isinstance(chunk, str):
+                    stderr_chunks.append(chunk)
+
+        stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+        stderr_thread.start()
+
+        last_pct = -1
+        if proc.stdout is not None:
+            for line in proc.stdout:
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+                line = line.strip()
+                if line.startswith("out_time_us=") and duration_sec and duration_sec > 0:
+                    try:
+                        us = int(line.split("=", 1)[1])
+                        pct = max(0, min(99, int((us / 1_000_000.0) / duration_sec * 100)))
+                        if pct != last_pct:
+                            last_pct = pct
+                            if on_progress is not None:
+                                on_progress(pct)
+                    except ValueError:
+                        pass
+
+        proc.wait()
+        stderr_thread.join(timeout=2.0)
+        stderr_out = "".join(stderr_chunks)
 
         if cancel_event is not None and cancel_event.is_set():
             if os.path.exists(output_path):
@@ -275,16 +416,40 @@ def process_media_file(
             return False, "Cancelled"
 
         if proc.returncode != 0:
-            error_tail = stderr_out.strip().splitlines()[-1] if stderr_out else "Unknown FFmpeg error"
+            lines = [
+                line.strip()
+                for line in (stderr_out or "").splitlines()
+                if line.strip() and "Press [q] to stop" not in line
+            ]
+            error_tail = lines[-1] if lines else "Unknown FFmpeg error"
             return False, error_tail
         return True, output_path
     except Exception as exc:
         if cancel_event is not None and cancel_event.is_set():
-            if os.path.exists(output_path):
-                try:
-                    os.remove(output_path)
-                except OSError:
-                    pass
+            _remove_incomplete_output(output_path)
+            return False, "Cancelled"
+
+        if proc.returncode != 0:
+            _remove_incomplete_output(output_path)
+            lines = [
+                line.strip()
+                for line in (stderr_out or "").splitlines()
+                if line.strip() and "Press [q] to stop" not in line
+            ]
+            error_tail = lines[-1] if lines else "Unknown FFmpeg error"
+            return False, error_tail
+        return True, output_path
+    except Exception as exc:
+        _remove_incomplete_output(output_path)
+        if cancel_event is not None and cancel_event.is_set():
             return False, "Cancelled"
         return False, str(exc)
 
+
+def _remove_incomplete_output(output_path: str) -> None:
+    """Delete any zero-byte or partial output file left behind after a failed/cancelled encode."""
+    if output_path and os.path.exists(output_path):
+        try:
+            os.remove(output_path)
+        except OSError:
+            pass

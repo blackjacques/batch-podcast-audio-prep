@@ -1,3 +1,4 @@
+import io
 import os
 import sys
 import pytest
@@ -105,10 +106,12 @@ def test_strip_existing_settings_tag(tagged_name, clean_base):
     assert strip_existing_settings_tag(tagged_name) == clean_base
 
 
-def _mock_popen_proc(returncode: int = 0, stderr: str = "") -> MagicMock:
-    """Create a mock subprocess.Popen instance returning (stdout, stderr) from communicate()."""
+def _mock_popen_proc(returncode: int = 0, stderr: str = "", stdout: str = "") -> MagicMock:
+    """Create a mock subprocess.Popen instance supporting streaming stdout/stderr and wait()."""
     proc = MagicMock(returncode=returncode)
-    proc.communicate.return_value = ("", stderr)
+    proc.stdout = io.StringIO(stdout)
+    proc.stderr = io.StringIO(stderr)
+    proc.wait = MagicMock(return_value=returncode)
     return proc
 
 
@@ -384,12 +387,14 @@ class TestCancellationAndCleanup:
 
             mock_proc = MagicMock()
             mock_proc.returncode = -15  # SIGTERM
+            mock_proc.stdout = io.StringIO("")
+            mock_proc.stderr = io.StringIO("Terminated")
 
-            def fake_communicate(*_args, **_kwargs):
+            def fake_wait(*_args, **_kwargs):
                 cancel_event.set()
-                return ("", "Terminated")
+                return -15
 
-            mock_proc.communicate = fake_communicate
+            mock_proc.wait = fake_wait
             return mock_proc
 
         monkeypatch.setattr("subprocess.Popen", fake_popen)
@@ -410,3 +415,164 @@ class TestCancellationAndCleanup:
         assert msg == "Cancelled"
         assert len(registered_procs) == 1
         assert not expected_partial.exists()
+
+def test_build_and_strip_settings_tag_all_spaces():
+    """Verify 'All Spaces' appends _trimall<pause>s and strips cleanly on re-processing."""
+    tag = build_settings_tag(
+        output_format="MP3 (320 kbps)",
+        lufs_preset="Podcast (-16 LUFS)",
+        downmix_mono=True,
+        silence_mode="All Spaces",
+        max_pause_sec=1.5,
+    )
+    assert tag == "_mp3_320k_16lufs_mono_trimall1.5s"
+
+    stripped = strip_existing_settings_tag(f"episode_04{tag}")
+    assert stripped == "episode_04"
+
+
+@patch("processor.subprocess.Popen")
+@patch("processor._get_media_duration_sec", return_value=600.0)  # 10 min (<= 45 min)
+def test_process_media_file_leading_trailing_short_file_uses_areverse(mock_dur, mock_popen):
+    """Verify files <= 45 min use exact areverse leading/trailing silence removal."""
+    mock_popen.return_value = _mock_popen_proc(returncode=0, stderr="")
+
+    ok, _ = process_media_file(
+        input_path=os.path.join("Videos", "short_ep.mp4"),
+        output_dir="",
+        output_format="MP3 (320 kbps)",
+        lufs_preset="No Normalization",
+        downmix_mono=False,
+        silence_mode="Leading & Trailing",
+    )
+
+    assert ok is True
+    cmd = mock_popen.call_args[0][0]
+    af_arg = cmd[cmd.index("-af") + 1]
+    assert "areverse" in af_arg
+    assert "start_periods=1:start_duration=0.2:start_threshold=-50dB" in af_arg
+
+
+@patch("processor.subprocess.Popen")
+@patch("processor._get_media_duration_sec", return_value=3600.0)  # 60 min (> 45 min)
+def test_process_media_file_leading_trailing_long_file_uses_streaming_fallback(mock_dur, mock_popen):
+    """Verify files > 45 min switch to zero-RAM streaming silence trim without areverse."""
+    mock_popen.return_value = _mock_popen_proc(returncode=0, stderr="")
+
+    ok, _ = process_media_file(
+        input_path=os.path.join("Videos", "long_movie.mp4"),
+        output_dir="",
+        output_format="MP3 (320 kbps)",
+        lufs_preset="No Normalization",
+        downmix_mono=False,
+        silence_mode="Leading & Trailing",
+    )
+
+    assert ok is True
+    cmd = mock_popen.call_args[0][0]
+    af_arg = cmd[cmd.index("-af") + 1]
+    assert "areverse" not in af_arg
+    assert "stop_periods=-1:stop_duration=2.0:stop_threshold=-50dB" in af_arg
+
+
+@patch("processor.subprocess.Popen")
+def test_process_media_file_all_spaces_custom_pause(mock_popen):
+    """Verify 'All Spaces' uses streaming pause truncation with the chosen max_pause_sec."""
+    mock_popen.return_value = _mock_popen_proc(returncode=0, stderr="")
+
+    ok, out_path = process_media_file(
+        input_path=os.path.join("Videos", "interview.mp4"),
+        output_dir="",
+        output_format="MP3 (320 kbps)",
+        lufs_preset="No Normalization",
+        downmix_mono=False,
+        silence_mode="All Spaces",
+        max_pause_sec=0.5,
+    )
+
+    assert ok is True
+    assert out_path.endswith("_mp3_320k_nolufs_stereo_trimall0.5s.mp3")
+    cmd = mock_popen.call_args[0][0]
+    af_arg = cmd[cmd.index("-af") + 1]
+    assert "areverse" not in af_arg
+    assert "stop_periods=-1:stop_duration=0.5:stop_threshold=-50dB" in af_arg
+
+
+@patch("processor.subprocess.Popen")
+def test_process_media_file_silence_mode_off(mock_popen):
+    """Verify 'Off' omits silenceremove completely."""
+    mock_popen.return_value = _mock_popen_proc(returncode=0, stderr="")
+
+    ok, out_path = process_media_file(
+        input_path=os.path.join("Videos", "raw.mp4"),
+        output_dir="",
+        output_format="MP3 (320 kbps)",
+        lufs_preset="No Normalization",
+        downmix_mono=False,
+        silence_mode="Off",
+    )
+
+    assert ok is True
+    assert out_path.endswith("_mp3_320k_nolufs_stereo.mp3")
+    cmd = mock_popen.call_args[0][0]
+    assert "-af" not in cmd
+
+@patch("processor.subprocess.Popen")
+@patch("processor._get_media_duration_sec", return_value=3600.0)  # 60 min (> 45 min)
+def test_process_media_file_leading_trailing_long_file_uses_streaming_fallback(mock_dur, mock_popen):
+    """Verify files > 45 min switch to zero-RAM streaming silence trim without areverse and emit status."""
+    mock_popen.return_value = _mock_popen_proc(returncode=0, stderr="")
+    status_cb = MagicMock()
+
+    ok, _ = process_media_file(
+        input_path=os.path.join("Videos", "long_movie.mp4"),
+        output_dir="",
+        output_format="MP3 (320 kbps)",
+        lufs_preset="No Normalization",
+        downmix_mono=False,
+        on_status=status_cb,
+        silence_mode="Leading & Trailing",
+    )
+
+    assert ok is True
+    status_cb.assert_called_once()
+    assert "long_movie.mp4" in status_cb.call_args[0][0]
+    assert "2.0s" in status_cb.call_args[0][0]
+
+    cmd = mock_popen.call_args[0][0]
+    af_arg = cmd[cmd.index("-af") + 1]
+    assert "areverse" not in af_arg
+    assert "stop_periods=-1:stop_duration=2.0:stop_threshold=-50dB" in af_arg
+
+    def test_process_media_file_deletes_zero_byte_output_on_failure(self, monkeypatch, tmp_path):
+        """Verify any 0-byte (or partial) output file is deleted when FFmpeg exits non-zero."""
+        src = tmp_path / "corrupt.mp4"
+        src.write_bytes(b"not a valid media stream")
+
+        monkeypatch.setattr("processor.get_ffmpeg_path", lambda: "ffmpeg")
+        monkeypatch.setattr(
+            "processor._resolve_format_and_codec",
+            lambda *_args, **_kwargs: (".mp3", "320k", ["-b:a", "320k"]),
+        )
+
+        def fake_popen(cmd, **_kwargs):
+            out_file = cmd[-1]
+            # Simulate FFmpeg creating an empty 0-byte file before failing
+            with open(out_file, "wb"):
+                pass
+            return _mock_popen_proc(returncode=1, stderr="Invalid data found when processing input")
+
+        monkeypatch.setattr("subprocess.Popen", fake_popen)
+
+        ok, msg = process_media_file(
+            input_path=str(src),
+            output_dir=str(tmp_path),
+            output_format="MP3 (320 kbps)",
+            lufs_preset="Podcast (-16 LUFS)",
+            silence_mode="Off",
+        )
+
+        expected_out = tmp_path / "corrupt_mp3_320k_16lufs_mono.mp3"
+        assert ok is False
+        assert "Invalid data found" in msg
+        assert not expected_out.exists()

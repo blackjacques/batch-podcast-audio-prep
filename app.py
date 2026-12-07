@@ -4,9 +4,15 @@ import sys
 import threading
 import webbrowser
 import customtkinter as ctk
+import json
 from tkinter import filedialog, messagebox
 from tkinterdnd2 import DND_FILES, TkinterDnD
-from processor import build_expected_output_path, process_media_file
+from processor import (
+    _get_media_duration_sec,
+    build_expected_output_path,
+    get_ffmpeg_path,
+    process_media_file,
+)
 
 # Configure global dark theme
 ctk.set_appearance_mode("Dark")
@@ -15,13 +21,35 @@ ctk.set_default_color_theme("blue")
 # Replace before PyInstaller build
 SUPPORT_URL = "https://github.com/blackjacques/batch-podcast-audio-prep/issues"  
 
-SUPPORTED_EXTS = (".mp4", ".mkv", ".mov", ".avi", ".wav", ".mp3", ".flac", ".m4a")
+SUPPORTED_EXTS = (
+    ".mp4", ".m4v", ".mkv", ".mov", ".avi", ".wmv", ".flv", ".webm",
+    ".wav", ".mp3", ".flac", ".m4a", ".aac", ".ogg", ".wma",
+)
 
 def get_resource_path(filename: str) -> str:
     """Locate bundled resources (like app_icon.ico) in PyInstaller or local dev folder."""
     if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
         return os.path.join(sys._MEIPASS, filename)
     return os.path.join(os.path.dirname(os.path.abspath(__file__)), filename)
+
+def get_settings_path() -> str:
+    """Return a writable OS-standard path for persistent user settings."""
+    if sys.platform == "win32":
+        base = os.environ.get("APPDATA") or os.path.expanduser("~")
+    elif sys.platform == "darwin":
+        base = os.path.join(os.path.expanduser("~"), "Library", "Application Support")
+    else:
+        base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+
+    config_dir = os.path.join(base, "BatchVideoToPodcastAudioPrep")
+    os.makedirs(config_dir, exist_ok=True)
+    return os.path.join(config_dir, "settings.json")
+
+def _format_elapsed(seconds: float) -> str:
+    """Format elapsed duration concisely as seconds (<60s) or decimal minutes (>=60s)."""
+    if seconds >= 60.0:
+        return f"{seconds / 60.0:.2f}m"
+    return f"{seconds:.1f}s"
 
 class ConflictDialog(ctk.CTkToplevel):
     """Modal dialog with explicit Overwrite / Auto-Number / Cancel buttons."""
@@ -89,15 +117,20 @@ class PodcastPrepApp(ctk.CTk, TkinterDnD.DnDWrapper):
         self.TkdndVersion = TkinterDnD._require(self)
 
         self.title("Batch Video-to-Podcast Audio Prep")
-        self.geometry("820x620")
-        self.minsize(760, 580)
+        self.geometry("820x740")
+        self.minsize(760, 690)
 
         if sys.platform == "win32":
             icon_path = get_resource_path("app_icon.ico")
             if os.path.exists(icon_path):
                 self.iconbitmap(icon_path)
                 self.after(250, lambda: self.iconbitmap(icon_path))
-
+        elif sys.platform == "darwin":
+            icns_path = get_resource_path("app_icon.icns")
+            if os.path.exists(icns_path):
+                from PIL import Image, ImageTk
+                self._mac_icon = ImageTk.PhotoImage(Image.open(icns_path))
+                self.iconphoto(True, self._mac_icon)
 
         self.file_queue = []
         self.completed_files = {}
@@ -109,6 +142,7 @@ class PodcastPrepApp(ctk.CTk, TkinterDnD.DnDWrapper):
         self.active_process = None
 
         self._build_ui()
+        self._load_settings()
 
         self.default_btn_color = self.start_btn.cget("fg_color")
         self.default_btn_hover = self.start_btn.cget("hover_color")
@@ -118,7 +152,7 @@ class PodcastPrepApp(ctk.CTk, TkinterDnD.DnDWrapper):
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
     def _on_close(self):
-        """Confirm before closing if a batch is actively running, and terminate FFmpeg."""
+        """Confirm before closing if a batch is actively running, save settings, and terminate FFmpeg."""
         if self.is_processing:
             if not messagebox.askyesno(
                 "Batch In Progress",
@@ -131,6 +165,7 @@ class PodcastPrepApp(ctk.CTk, TkinterDnD.DnDWrapper):
                     self.active_process.terminate()
                 except OSError:
                     pass
+        self._save_settings()
         self.destroy()
 
     def _build_ui(self):
@@ -198,6 +233,18 @@ class PodcastPrepApp(ctk.CTk, TkinterDnD.DnDWrapper):
         ctk.CTkButton(btn_bar, text="+ Add Folder", width=110, command=self.add_folder).pack(
             side="left", padx=(0, 8)
         )
+
+        self.include_subfolders_var = ctk.BooleanVar(value=True)
+        ctk.CTkCheckBox(
+            btn_bar,
+            text="Include Subfolders",
+            variable=self.include_subfolders_var,
+            width=24,
+            checkbox_width=18,
+            checkbox_height=18,
+            font=ctk.CTkFont(size=12),
+        ).pack(side="left", padx=(0, 8))
+
         ctk.CTkButton(
             btn_bar,
             text="Clear List",
@@ -260,13 +307,38 @@ class PodcastPrepApp(ctk.CTk, TkinterDnD.DnDWrapper):
             ],
         ).pack(anchor="w", fill="x")
 
-        # Row 0, Column 2: Trim Silence Checkbox
-        self.trim_silence_var = ctk.BooleanVar(value=True)
-        ctk.CTkCheckBox(
-            settings_frame,
-            text="Trim Leading/Trailing Silence",
-            variable=self.trim_silence_var,
-        ).grid(row=0, column=2, padx=15, pady=(12, 6), sticky="sw")
+        # Row 0, Column 2: Silence Removal & Conditional Max Pause
+        silence_frame = ctk.CTkFrame(settings_frame, fg_color="transparent")
+        silence_frame.grid(row=0, column=2, padx=15, pady=(12, 6), sticky="new")
+
+        ctk.CTkLabel(silence_frame, text="Silence Removal", font=ctk.CTkFont(weight="bold")).pack(
+            anchor="w", pady=(0, 6)
+        )
+        self.silence_mode_var = ctk.StringVar(value="Leading & Trailing")
+        ctk.CTkOptionMenu(
+            silence_frame,
+            variable=self.silence_mode_var,
+            values=["Leading & Trailing", "All Spaces", "Off"],
+        ).pack(anchor="w", fill="x")
+
+        pause_row = ctk.CTkFrame(silence_frame, fg_color="transparent")
+        pause_row.pack(anchor="w", fill="x", pady=(6, 0))
+
+        self.max_pause_label = ctk.CTkLabel(
+            pause_row, text="Max Pause:", font=ctk.CTkFont(size=12), text_color="gray60"
+        )
+        self.max_pause_label.pack(side="left", padx=(0, 6))
+
+        self.max_pause_var = ctk.StringVar(value="1.0s")
+        self.max_pause_menu = ctk.CTkOptionMenu(
+            pause_row,
+            variable=self.max_pause_var,
+            values=["0.5s", "1.0s", "1.5s", "2.0s"],
+            width=85,
+            height=24,
+            state="disabled",
+        )
+        self.max_pause_menu.pack(side="left")
 
         # Row 1, Column 0: Fade-In Slider
         fade_in_frame = ctk.CTkFrame(settings_frame, fg_color="transparent")
@@ -326,27 +398,191 @@ class PodcastPrepApp(ctk.CTk, TkinterDnD.DnDWrapper):
         )
         self.out_label.grid(row=0, column=1, sticky="w")
 
-        # --- Footer & Progress ---
+        ctk.CTkButton(
+            out_frame,
+            text="Reset",
+            width=65,
+            fg_color="transparent",
+            border_width=1,
+            command=self.reset_output_dir,
+        ).grid(row=0, column=2, padx=(10, 0), sticky="e")
+
+        # --- Footer & Progress (HandBrake-style 2-line status + compact scrollable activity log) ---
         footer_frame = ctk.CTkFrame(self, fg_color="transparent")
-        footer_frame.grid(row=3, column=0, padx=20, pady=(5, 20), sticky="ew")
+        footer_frame.grid(row=3, column=0, padx=20, pady=(5, 18), sticky="ew")
         footer_frame.grid_columnconfigure(0, weight=1)
 
-        self.status_label = ctk.CTkLabel(footer_frame, text="Ready", anchor="w")
-        self.status_label.grid(row=0, column=0, sticky="w")
+        # Line 1: Active Job / Headline (bold)
+        self.status_job_label = ctk.CTkLabel(
+            footer_frame,
+            text="Ready",
+            font=ctk.CTkFont(size=13, weight="bold"),
+            anchor="w",
+            justify="left",
+            wraplength=560,
+        )
+        self.status_job_label.grid(row=0, column=0, padx=(0, 15), sticky="ew")
+
+        # Line 2: Live Detail / Progress / Error (turns red on errors)
+        self.status_detail_label = ctk.CTkLabel(
+            footer_frame,
+            text="Add files or drag & drop to begin.",
+            font=ctk.CTkFont(size=12),
+            text_color="gray75",
+            anchor="w",
+            justify="left",
+            wraplength=560,
+        )
+        self.status_detail_label.grid(row=1, column=0, pady=(1, 4), padx=(0, 15), sticky="ew")
+        # Alias for backwards compatibility with any caller referencing status_label
+        self.status_label = self.status_job_label
+
+        # Compact scrollable activity history (shows completed tasks, warnings, and red errors)
+        self.activity_log = ctk.CTkTextbox(
+            footer_frame,
+            height=62,
+            font=ctk.CTkFont(size=11),
+            wrap="word",
+        )
+        self.activity_log.grid(row=2, column=0, pady=(0, 6), padx=(0, 15), sticky="ew")
+        self.activity_log.tag_config("error", foreground="#E74C3C")
+        self.activity_log.tag_config("info", foreground="#F39C12")
+        self.activity_log.tag_config("success", foreground="#2ECC71")
+        self.activity_log.configure(state="disabled")
 
         self.progress_bar = ctk.CTkProgressBar(footer_frame)
-        self.progress_bar.grid(row=1, column=0, pady=(4, 0), padx=(0, 15), sticky="ew")
+        self.progress_bar.grid(row=3, column=0, padx=(0, 15), sticky="ew")
         self.progress_bar.set(0)
 
         self.start_btn = ctk.CTkButton(
             footer_frame,
             text="Start Batch Process",
-            height=40,
+            height=50,
             width=180,
+            corner_radius=8,
             font=ctk.CTkFont(size=14, weight="bold"),
             command=self.start_batch,
         )
-        self.start_btn.grid(row=0, column=1, rowspan=2, sticky="e")
+        self.start_btn.grid(row=0, column=1, rowspan=4, sticky="e")
+
+        footer_frame.bind(
+            "<Configure>",
+            lambda e: (
+                self.status_job_label.configure(wraplength=max(240, e.width - 210)),
+                self.status_detail_label.configure(wraplength=max(240, e.width - 210)),
+            ),
+        )
+        
+        for var in (
+            self.format_var,
+            self.lufs_var,
+            self.max_pause_var,
+            self.fade_in_var,
+            self.fade_out_var,
+            self.mono_var,
+        ):
+            var.trace_add("write", self._on_settings_changed)
+
+        self.silence_mode_var.trace_add("write", self._on_silence_mode_changed)
+
+    def _load_settings(self):
+        """Restore saved folders and encoding preferences from disk."""
+        home_dir = os.path.expanduser("~")
+        self.last_source_dir = home_dir
+        self.last_output_dir = home_dir
+
+        try:
+            with open(get_settings_path(), "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (FileNotFoundError, json.JSONDecodeError, OSError):
+            return
+
+        src = data.get("last_source_dir", "")
+        if src and os.path.isdir(src):
+            self.last_source_dir = src
+
+        if "include_subfolders" in data:
+            self.include_subfolders_var.set(bool(data["include_subfolders"]))
+
+        out_last = data.get("last_output_dir", "")
+        if out_last and os.path.isdir(out_last):
+            self.last_output_dir = out_last
+
+        saved_out = data.get("output_dir", "")
+        if saved_out and os.path.isdir(saved_out):
+            self.output_dir = saved_out
+            self.out_label.configure(text=saved_out, text_color="white")
+
+        if "format" in data:
+            self.format_var.set(data["format"])
+        if "lufs" in data:
+            self.lufs_var.set(data["lufs"])
+
+        if "silence_mode" in data and data["silence_mode"] in (
+            "Leading & Trailing",
+            "All Spaces",
+            "Off",
+        ):
+            self.silence_mode_var.set(data["silence_mode"])
+        elif "trim_silence" in data:
+            self.silence_mode_var.set("Leading & Trailing" if data["trim_silence"] else "Off")
+
+        if "max_pause" in data and data["max_pause"] in ("0.5s", "1.0s", "1.5s", "2.0s"):
+            self.max_pause_var.set(data["max_pause"])
+
+        self._on_silence_mode_changed()
+
+        if "downmix_mono" in data:
+            self.mono_var.set(bool(data["downmix_mono"]))
+        if "fade_in" in data:
+            val = float(data["fade_in"])
+            self.fade_in_var.set(val)
+            self.fade_in_label.configure(text=f"Fade In: {round(val, 1):.1f}s")
+        if "fade_out" in data:
+            val = float(data["fade_out"])
+            self.fade_out_var.set(val)
+            self.fade_out_label.configure(text=f"Fade Out: {round(val, 1):.1f}s")
+
+    def _save_settings(self):
+        """Persist current folders and encoding preferences to disk."""
+        data = {
+            "last_source_dir": getattr(self, "last_source_dir", ""),
+            "include_subfolders": self.include_subfolders_var.get(),
+            "last_output_dir": getattr(self, "last_output_dir", ""),
+            "output_dir": getattr(self, "output_dir", ""),
+            "format": self.format_var.get(),
+            "lufs": self.lufs_var.get(),
+            "silence_mode": self.silence_mode_var.get(),
+            "max_pause": self.max_pause_var.get(),
+            "downmix_mono": self.mono_var.get(),
+            "fade_in": round(self.fade_in_var.get(), 1),
+            "fade_out": round(self.fade_out_var.get(), 1),
+        }
+        try:
+            with open(get_settings_path(), "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2)
+        except OSError:
+            pass
+
+    def _on_settings_changed(self, *_args):
+        """Reset completed files back to [Queued] whenever any processing parameter changes."""
+        if getattr(self, "is_processing", False) or not getattr(self, "completed_files", None):
+            return
+
+        count = len(self.completed_files)
+        self.completed_files.clear()
+        self.progress_bar.set(0)
+        self._refresh_queue_display()
+        self._set_status(
+            f"Settings changed — reset {count} completed file(s) to queue for reprocessing."
+        )
+
+    def _on_silence_mode_changed(self, *_args):
+        """Enable Max Pause selector only when 'All Spaces' is chosen, and reset completed items."""
+        is_all_spaces = self.silence_mode_var.get() == "All Spaces"
+        self.max_pause_menu.configure(state="normal" if is_all_spaces else "disabled")
+        self.max_pause_label.configure(text_color="white" if is_all_spaces else "gray60")
+        self._on_settings_changed()
 
     def show_help_dialog(self):
         """Open the bundled User_Guide.pdf using the OS default PDF viewer."""
@@ -359,7 +595,7 @@ class PodcastPrepApp(ctk.CTk, TkinterDnD.DnDWrapper):
             if sys.platform == "win32":
                 os.startfile(pdf_path)
             elif sys.platform == "darwin":
-                subprocess.run(["open", pdf_path], check=False)
+                subprocess.run(["open", pdf_path], check=Fase)
             else:
                 subprocess.run(["xdg-open", pdf_path], check=False)
         except Exception as exc:
@@ -388,7 +624,7 @@ class PodcastPrepApp(ctk.CTk, TkinterDnD.DnDWrapper):
 
         ctk.CTkLabel(
             win,
-            text="Version 1.0.0",
+            text="Version 1.1.0",
             font=ctk.CTkFont(size=13),
             text_color="gray70",
         ).pack(pady=(0, 12))
@@ -414,11 +650,26 @@ class PodcastPrepApp(ctk.CTk, TkinterDnD.DnDWrapper):
 
     # --- Queue Management, Drag-and-Drop & Re-Queue Handling ---
     def _ingest_paths(self, candidate_paths: list[str], empty_error_msg: str):
-        """Add new files, or silently reset already-listed files back to [Queued]."""
+        """Filter unsupported extensions, alert if any were skipped, and queue valid media."""
+        if not candidate_paths:
+            messagebox.showinfo("No Supported Media Found", empty_error_msg)
+            return
+
+        valid_paths = [
+            p for p in candidate_paths
+            if not os.path.basename(p).startswith("._")
+            and p.lower().endswith(SUPPORTED_EXTS)
+        ]
+        skipped_paths = [p for p in candidate_paths if p not in valid_paths]
+
+        if not valid_paths:
+            messagebox.showinfo("No Supported Media Found", empty_error_msg)
+            return
+
         new_count = 0
         requeued_count = 0
 
-        for path in candidate_paths:
+        for path in valid_paths:
             if path not in self.file_queue:
                 self.file_queue.append(path)
                 new_count += 1
@@ -433,53 +684,93 @@ class PodcastPrepApp(ctk.CTk, TkinterDnD.DnDWrapper):
             self._set_status(
                 f"Added {new_count} new file(s), reset {requeued_count} existing file(s) to queue."
             )
-        elif not candidate_paths:
-            messagebox.showinfo("No Supported Media Found", empty_error_msg)
 
-    def _collect_folder_media(self, folder_path: str) -> list[str]:
-        """Recursively find all supported media files in a folder."""
+        if skipped_paths:
+            preview = "\n".join(f"• {os.path.basename(p)}" for p in skipped_paths[:8])
+            if len(skipped_paths) > 8:
+                preview += f"\n...and {len(skipped_paths) - 8} more"
+            messagebox.showwarning(
+                "Unsupported Files Skipped",
+                f"{len(skipped_paths)} unsupported file(s) were skipped:\n\n"
+                f"{preview}\n\n"
+                f"Supported formats: {', '.join(SUPPORTED_EXTS)}",
+            )
+
+    def _collect_folder_media(self, folder: str, include_subfolders: bool = True) -> list[str]:
+        """Collect supported media files from a folder (recursively or top-level only)."""
         found = []
-        for root, _, files in os.walk(folder_path):
-            for file in files:
-                if file.lower().endswith(SUPPORTED_EXTS):
-                    found.append(os.path.join(root, file))
+        if include_subfolders:
+            for root, _dirs, files in os.walk(folder):
+                for name in sorted(files):
+                    if not name.startswith("._") and name.lower().endswith(SUPPORTED_EXTS):
+                        found.append(os.path.join(root, name))
+        else:
+            for name in sorted(os.listdir(folder)):
+                full_path = os.path.join(folder, name)
+                if (
+                    os.path.isfile(full_path)
+                    and not name.startswith("._")
+                    and name.lower().endswith(SUPPORTED_EXTS)
+                ):
+                    found.append(full_path)
         return found
 
     def _on_drop_files(self, event):
         if self.is_processing:
             return
 
+        include_sub = self.include_subfolders_var.get()
         candidates = []
         for item in self.tk.splitlist(event.data):
             if os.path.isdir(item):
-                candidates.extend(self._collect_folder_media(item))
-            elif os.path.isfile(item) and item.lower().endswith(SUPPORTED_EXTS):
+                candidates.extend(self._collect_folder_media(item, include_subfolders=include_sub))
+            elif os.path.isfile(item):
                 candidates.append(item)
 
         self._ingest_paths(
             candidates,
             "None of the dropped items were supported video or audio files.\n\n"
             f"Supported formats: {', '.join(SUPPORTED_EXTS)}",
-        )    
+        )
 
     def add_files(self):
-        files = filedialog.askopenfilenames(
+        media_patterns = " ".join(f"*{ext}" for ext in SUPPORTED_EXTS)
+        initial_dir = getattr(self, "last_source_dir", "") or os.path.expanduser("~")
+        if not os.path.isdir(initial_dir):
+            initial_dir = os.path.expanduser("~")
+
+        paths = filedialog.askopenfilenames(
             title="Select Video or Audio Files",
-            filetypes=[("Media Files", "*.mp4 *.mkv *.mov *.avi *.wav *.mp3 *.flac *.m4a")],
+            initialdir=initial_dir,
+            filetypes=[
+                ("Media Files", media_patterns),
+                ("All Files", "*.*"),
+            ],
         )
-        if files:
+        if paths:
+            self.last_source_dir = os.path.dirname(paths[0])
             self._ingest_paths(
-                list(files),
-                "None of the selected files are supported media formats.",
+                list(paths),
+                "No supported video or audio files were selected.",
             )
 
     def add_folder(self):
-        folder = filedialog.askdirectory(title="Select Folder")
+        initial_dir = getattr(self, "last_source_dir", "") or os.path.expanduser("~")
+        if not os.path.isdir(initial_dir):
+            initial_dir = os.path.expanduser("~")
+
+        folder = filedialog.askdirectory(
+            title="Select Folder",
+            initialdir=initial_dir,
+        )
         if folder:
-            found = self._collect_folder_media(folder)
+            self.last_source_dir = folder
+            include_sub = self.include_subfolders_var.get()
+            found = self._collect_folder_media(folder, include_subfolders=include_sub)
+            scope_note = "or its subfolders" if include_sub else "(Include Subfolders is unchecked)"
             self._ingest_paths(
                 found,
-                "No supported video or audio files were found in that folder.\n\n"
+                f"No supported video or audio files were found in that folder {scope_note}.\n\n"
                 f"Supported formats: {', '.join(SUPPORTED_EXTS)}",
             )
 
@@ -493,10 +784,35 @@ class PodcastPrepApp(ctk.CTk, TkinterDnD.DnDWrapper):
             self.overwrite_mode.clear()
 
     def select_output_dir(self):
-        folder = filedialog.askdirectory(title="Select Output Folder")
+        initial_dir = (
+            getattr(self, "output_dir", "")
+            or getattr(self, "last_output_dir", "")
+            or os.path.expanduser("~")
+        )
+        if not os.path.isdir(initial_dir):
+            initial_dir = os.path.expanduser("~")
+
+        folder = filedialog.askdirectory(
+            title="Select Output Folder",
+            initialdir=initial_dir,
+        )
         if folder:
-            self.output_dir = folder
-            self.out_label.configure(text=folder, text_color="white")
+            self.last_output_dir = folder
+            if os.path.normpath(folder) != os.path.normpath(self.output_dir):
+                self.output_dir = folder
+                self.out_label.configure(text=folder, text_color="white")
+                self._on_settings_changed()
+
+    def reset_output_dir(self):
+        """Clear any custom output folder and revert to saving alongside source files."""
+        if not self.output_dir:
+            return
+        self.output_dir = ""
+        self.out_label.configure(
+            text="Same as source folder (appends processing settings)",
+            text_color="gray70",
+        )
+        self._on_settings_changed()
 
     def _refresh_queue_display(self):
         self.queue_textbox.configure(state="normal")
@@ -528,6 +844,9 @@ class PodcastPrepApp(ctk.CTk, TkinterDnD.DnDWrapper):
             return
 
         # Check if any pending output file already exists on disk with current settings
+        silence_mode = self.silence_mode_var.get()
+        max_pause_sec = float(self.max_pause_var.get().rstrip("s"))
+
         colliding_names = []
         for path in pending_paths:
             expected_out = build_expected_output_path(
@@ -535,10 +854,11 @@ class PodcastPrepApp(ctk.CTk, TkinterDnD.DnDWrapper):
                 output_dir=self.output_dir,
                 output_format=self.format_var.get(),
                 lufs_preset=self.lufs_var.get(),
-                trim_silence=self.trim_silence_var.get(),
                 downmix_mono=self.mono_var.get(),
                 fade_in_sec=round(self.fade_in_var.get(), 1),
                 fade_out_sec=round(self.fade_out_var.get(), 1),
+                silence_mode=silence_mode,
+                max_pause_sec=max_pause_sec,
             )
             if os.path.exists(expected_out):
                 colliding_names.append(os.path.basename(expected_out))
@@ -605,10 +925,19 @@ class PodcastPrepApp(ctk.CTk, TkinterDnD.DnDWrapper):
 
         selected_format = self.format_var.get()
         selected_lufs = self.lufs_var.get()
-        trim_silence = self.trim_silence_var.get()
         downmix_mono = self.mono_var.get()
         fade_in_sec = round(self.fade_in_var.get(), 1)
         fade_out_sec = round(self.fade_out_var.get(), 1)
+        selected_silence_mode = self.silence_mode_var.get()
+        selected_max_pause = float(self.max_pause_var.get().rstrip("s"))
+
+        ffmpeg_bin = get_ffmpeg_path()
+        file_weights = []
+        for _, path in pending:
+            dur = _get_media_duration_sec(ffmpeg_bin, path)
+            file_weights.append(dur if (dur is not None and dur > 0) else 60.0)
+        total_weight = sum(file_weights) or float(total)
+        completed_weight = 0.0
 
         def _register_proc(proc):
             self.active_process = proc
@@ -619,48 +948,118 @@ class PodcastPrepApp(ctk.CTk, TkinterDnD.DnDWrapper):
 
             filename = os.path.basename(filepath)
             file_start = time.time()
+            current_weight = file_weights[step - 1]
+            job_headline = f"Processing ({step}/{total}): {filename}"
+            status_note = ["Normalizing & encoding..."]
 
-            self.after(0, self._update_queue_item_status, queue_idx, "[Processing...]")
-            self.after(
-                0,
-                self._set_status,
-                f"Processing ({step}/{total}): {filename} — Normalizing & encoding...",
-            )
+            self.after(0, self._update_queue_item_status, queue_idx, "[Processing 0%]")
+            self.after(0, self._set_status, job_headline, f"0% — {status_note[0]}")
+
+            def _on_file_status(msg: str, headline=job_headline, note_ref=status_note):
+                note_ref[0] = msg
+                self.after(0, self._set_status, headline, msg)
+                self.after(0, self._append_activity_log, f"ℹ {msg}", "info")
+
+            def _on_file_progress(
+                pct: int,
+                q_idx=queue_idx,
+                base_w=completed_weight,
+                cur_w=current_weight,
+                headline=job_headline,
+                note_ref=status_note,
+            ):
+                if self.cancel_event.is_set():
+                    return
+                self.after(0, self._update_queue_item_status, q_idx, f"[Processing {pct}%]")
+                self.after(0, self._set_status, headline, f"{pct}% — {note_ref[0]}")
+                overall = min(0.999, (base_w + cur_w * (pct / 100.0)) / total_weight)
+                self.after(0, self.progress_bar.set, overall)
 
             ok, info = process_media_file(
                 input_path=filepath,
                 output_dir=self.output_dir,
                 output_format=selected_format,
                 lufs_preset=selected_lufs,
-                trim_silence=trim_silence,
                 downmix_mono=downmix_mono,
                 fade_in_sec=fade_in_sec,
                 fade_out_sec=fade_out_sec,
                 overwrite=self.overwrite_mode.get(filepath, True),
                 cancel_event=self.cancel_event,
                 on_process_start=_register_proc,
+                on_status=_on_file_status,
+                on_progress=_on_file_progress,
+                silence_mode=selected_silence_mode,
+                max_pause_sec=selected_max_pause,
             )
 
             self.active_process = None
 
             if self.cancel_event.is_set() or info == "Cancelled":
                 self.after(0, self._update_queue_item_status, queue_idx, "[Cancelled]")
+                self.after(0, self._append_activity_log, f"⏹ Cancelled: {filename}", "info")
                 break
 
             elapsed = round(time.time() - file_start, 1)
+            elapsed_str = _format_elapsed(elapsed)
+            completed_weight += current_weight
 
             if ok:
                 success_count += 1
-                done_tag = f"[Done in {elapsed}s]"
-                self.completed_files[filepath] = done_tag
-                self.after(0, self._update_queue_item_status, queue_idx, done_tag)
-                self.after(0, self._set_status, f"Completed ({step}/{total}): {filename} ({elapsed}s)")
+                out_name = os.path.basename(info)
+                self.completed_files[filepath] = "[Done]"
+                self.after(0, self._update_queue_item_status, queue_idx, "[Done]")
+                self.after(
+                    0,
+                    self._set_status,
+                    f"Completed ({step}/{total}): {filename}",
+                    f"100% — Saved {out_name} ({elapsed_str})",
+                )
+                self.after(
+                    0,
+                    self._append_activity_log,
+                    f"✓ {filename} → {out_name} ({elapsed_str})",
+                    "success",
+                )
             else:
                 errors.append(f"{filename}: {info}")
                 self.after(0, self._update_queue_item_status, queue_idx, "[Failed]")
-                self.after(0, self._set_status, f"Error on ({step}/{total}): {filename}")
+                self.after(
+                    0,
+                    self._set_status,
+                    f"Error on ({step}/{total}): {filename}",
+                    info,
+                    True,
+                )
+                self.after(
+                    0,
+                    self._append_activity_log,
+                    f"✕ {filename} — Error: {info}",
+                    "error",
+                )
 
-            self.after(0, self.progress_bar.set, step / total)
+                # If more files remain in the batch, pause and ask whether to stop or continue
+                if step < total:
+                    decision_ready = threading.Event()
+                    should_continue = [False]
+
+                    def _ask_user(fn=filename, err=info):
+                        should_continue[0] = self._prompt_continue_on_error(fn, err)
+                        decision_ready.set()
+
+                    self.after(0, _ask_user)
+                    decision_ready.wait()
+
+                    if not should_continue[0]:
+                        self.cancel_event.set()
+                        self.after(
+                            0,
+                            self._append_activity_log,
+                            "⏹ Batch stopped by user after error.",
+                            "info",
+                        )
+                        break
+
+            self.after(0, self.progress_bar.set, completed_weight / total_weight)
 
         total_elapsed = round(time.time() - batch_start, 1)
         self.after(
@@ -693,26 +1092,58 @@ class PodcastPrepApp(ctk.CTk, TkinterDnD.DnDWrapper):
 
         if cancelled:
             self._set_status(
-                f"Batch cancelled ({success_count}/{total} completed). Partial file removed."
+                f"Batch cancelled ({success_count}/{total} completed).",
+                "Partial output file removed. Ready for next batch.",
             )
         elif total == 0:
-            self._set_status("All queued files are already processed. Add new files or click Clear List.")
+            self._set_status(
+                "Nothing to process",
+                "All queued files are already processed. Change a setting to re-run, or click Clear List.",
+            )
         elif not errors:
             self._set_status(
-                f"Done in {total_elapsed}s! Processed {success_count}/{total} file(s). Ready for next batch."
+                f"Done in {_format_elapsed(total_elapsed)}!",
+                f"Processed {success_count}/{total} file(s). Ready for next batch.",
             )
         else:
             self._set_status(
-                f"Finished in {total_elapsed}s with {len(errors)} error(s). {success_count}/{total} succeeded."
+                f"Finished in {_format_elapsed(total_elapsed)} with {len(errors)} error(s).",
+                f"{success_count}/{total} succeeded — see red error entries in activity log.",
+                is_error=True,
             )
-            self.queue_textbox.configure(state="normal")
-            self.queue_textbox.insert("end", "\n--- ERRORS ---\n" + "\n".join(errors) + "\n")
-            self.queue_textbox.configure(state="disabled")
 
-    def _set_status(self, text: str):
-        """Safely update status label from background thread and force immediate redraw."""
-        self.status_label.configure(text=text)
-        self.status_label.update_idletasks()
+    def _set_status(self, job_text: str, detail_text: str = "", is_error: bool = False):
+        """Update the two-line HandBrake-style status bar (with red font on errors)."""
+        self.status_job_label.configure(
+            text=job_text,
+            text_color="#E74C3C" if is_error else "white",
+        )
+        if hasattr(self, "status_detail_label"):
+            self.status_detail_label.configure(
+                text=detail_text,
+                text_color="#E74C3C" if is_error else "gray75",
+            )
+
+    def _append_activity_log(self, message: str, tag: str | None = None):
+        """Append a line to the compact scrollable activity history at the bottom."""
+        if not hasattr(self, "activity_log"):
+            return
+        self.activity_log.configure(state="normal")
+        if tag:
+            self.activity_log.insert("end", message + "\n", tag)
+        else:
+            self.activity_log.insert("end", message + "\n")
+        self.activity_log.see("end")
+        self.activity_log.configure(state="disabled")
+
+    def _prompt_continue_on_error(self, filename: str, error_msg: str) -> bool:
+        """Ask the user whether to continue processing remaining files after a failure."""
+        return messagebox.askyesno(
+            "File Processing Failed",
+            f"An error occurred while processing:\n{filename}\n\n"
+            f"Details: {error_msg}\n\n"
+            "Do you want to continue processing the remaining files in the queue?",
+        )
 
     def _update_queue_item_status(self, active_index: int, active_tag: str):
         self.queue_textbox.configure(state="normal")
