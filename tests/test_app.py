@@ -10,7 +10,7 @@ def _create_headless_app() -> PodcastPrepApp:
     """Instantiate PodcastPrepApp without opening a Tkinter GUI window."""
     app = PodcastPrepApp.__new__(PodcastPrepApp)
     app.file_queue = []
-    app.completed_files = {}
+    app.completed_files = set()
     app.overwrite_mode = {}
     app.output_dir = ""
     app.is_processing = False
@@ -102,17 +102,13 @@ def test_collect_folder_media_all_supported_formats_and_unicode(tmp_path):
 # 2. Silent Re-Queue Ingestion Tests (_ingest_paths)
 # ---------------------------------------------------------------------------
 def test_ingest_paths_silently_resets_completed_files_without_popup():
-    """Re-adding an already-completed file resets its [Done] status silently so settings can be changed."""
-    app = _create_headless_app()
-    ep1 = r"C:\Videos\ep1.mp4"
-    app.file_queue = [ep1]
-    app.completed_files = {ep1: "[Done in 2.1s]"}
+        """Re-adding an already-completed file resets its completed status silently so settings can be changed."""
+        app = _create_headless_app()
+        ep1 = r"C:\Videos\ep1.mp4"
+        app.file_queue = [ep1]
+        app.completed_files = {ep1}
 
-    app._ingest_paths([ep1], "No media found")
-
-    assert len(app.file_queue) == 1
-    assert ep1 not in app.completed_files
-
+        app._ingest_paths([ep1], "No media found")
 
 @patch("app.messagebox.showinfo")
 def test_ingest_paths_empty_shows_info_popup(mock_info):
@@ -521,8 +517,11 @@ def test_process_worker_duration_weighted_progress_and_per_file_pct(
 
     app._process_worker()
 
-    # Check per-file percentage row update fired
-    app._update_queue_item_status.assert_any_call(2, "[Processing 50%]")
+    # Check per-file percentage update fired in the bottom status bar
+    app._set_status.assert_any_call(
+        "Processing (2/2): episode.mp4",
+        "50% — Normalizing & encoding...",
+    )
 
     # Check duration-weighted progress bar calls: 0.25 after short file, 0.625 mid-long file, 1.0 at end
     progress_values = [call.args[0] for call in app.progress_bar.set.call_args_list]

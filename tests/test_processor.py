@@ -455,9 +455,10 @@ def test_process_media_file_leading_trailing_short_file_uses_areverse(mock_dur, 
 
 @patch("processor.subprocess.Popen")
 @patch("processor._get_media_duration_sec", return_value=3600.0)  # 60 min (> 45 min)
-def test_process_media_file_leading_trailing_long_file_uses_streaming_fallback(mock_dur, mock_popen):
-    """Verify files > 45 min switch to zero-RAM streaming silence trim without areverse."""
+def test_process_media_file_leading_trailing_long_file_uses_tail_slice(mock_dur, mock_popen):
+    """Verify files > 45 min use single-pass 5-min tail-slice -filter_complex with no status warning."""
     mock_popen.return_value = _mock_popen_proc(returncode=0, stderr="")
+    status_cb = MagicMock()
 
     ok, _ = process_media_file(
         input_path=os.path.join("Videos", "long_movie.mp4"),
@@ -465,14 +466,21 @@ def test_process_media_file_leading_trailing_long_file_uses_streaming_fallback(m
         output_format="MP3 (320 kbps)",
         lufs_preset="No Normalization",
         downmix_mono=False,
+        on_status=status_cb,
         silence_mode="Leading & Trailing",
     )
 
     assert ok is True
+    status_cb.assert_not_called()
+
     cmd = mock_popen.call_args[0][0]
-    af_arg = cmd[cmd.index("-af") + 1]
-    assert "areverse" not in af_arg
-    assert "stop_periods=-1:stop_duration=2.0:stop_threshold=-50dB" in af_arg
+    assert "-filter_complex" in cmd
+    assert "-af" not in cmd
+    fc = cmd[cmd.index("-filter_complex") + 1]
+    assert "atrim=end=3300.000" in fc
+    assert "atrim=start=3300.000" in fc
+    assert "areverse,silenceremove=start_periods=1:start_duration=0.2:start_threshold=-50dB,areverse" in fc
+    assert "concat=n=2:v=0:a=1" in fc
 
 
 @patch("processor.subprocess.Popen")
@@ -517,32 +525,6 @@ def test_process_media_file_silence_mode_off(mock_popen):
     cmd = mock_popen.call_args[0][0]
     assert "-af" not in cmd
 
-@patch("processor.subprocess.Popen")
-@patch("processor._get_media_duration_sec", return_value=3600.0)  # 60 min (> 45 min)
-def test_process_media_file_leading_trailing_long_file_uses_streaming_fallback(mock_dur, mock_popen):
-    """Verify files > 45 min switch to zero-RAM streaming silence trim without areverse and emit status."""
-    mock_popen.return_value = _mock_popen_proc(returncode=0, stderr="")
-    status_cb = MagicMock()
-
-    ok, _ = process_media_file(
-        input_path=os.path.join("Videos", "long_movie.mp4"),
-        output_dir="",
-        output_format="MP3 (320 kbps)",
-        lufs_preset="No Normalization",
-        downmix_mono=False,
-        on_status=status_cb,
-        silence_mode="Leading & Trailing",
-    )
-
-    assert ok is True
-    status_cb.assert_called_once()
-    assert "long_movie.mp4" in status_cb.call_args[0][0]
-    assert "2.0s" in status_cb.call_args[0][0]
-
-    cmd = mock_popen.call_args[0][0]
-    af_arg = cmd[cmd.index("-af") + 1]
-    assert "areverse" not in af_arg
-    assert "stop_periods=-1:stop_duration=2.0:stop_threshold=-50dB" in af_arg
 
     def test_process_media_file_deletes_zero_byte_output_on_failure(self, monkeypatch, tmp_path):
         """Verify any 0-byte (or partial) output file is deleted when FFmpeg exits non-zero."""

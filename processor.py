@@ -25,6 +25,7 @@ FADE_IN_TAG_PREFIX = "fi"
 FADE_OUT_TAG_PREFIX = "fo"
 
 LONG_FILE_THRESHOLD_SEC = 45 * 60  # 45 minutes (~1.5-2 GB max RAM for areverse)
+TAIL_SLICE_SEC = 300.0             # Last 5 minutes (~50 MB RAM max for areverse)
 
 def strip_existing_settings_tag(stem: str) -> str:
     """Remove any previously appended settings suffix from a filename stem cleanly."""
@@ -250,6 +251,83 @@ def build_expected_output_path(
     )
     return os.path.join(target_folder, f"{base_name}{settings_tag}{ext}")
 
+LONG_FILE_THRESHOLD_SEC = 2700  # 45 minutes
+TAIL_SLICE_SEC = 300.0          # Last 5 minutes (~50 MB RAM max for areverse)
+
+
+def build_audio_filter_chain(
+    lufs_preset: str,
+    silence_mode: str = "Leading & Trailing",
+    max_pause_sec: float = 1.0,
+    fade_in_sec: float = 0.0,
+    fade_out_sec: float = 0.0,
+    duration_sec: float | None = None,
+) -> tuple[str | None, bool]:
+    """
+    Build the FFmpeg audio filter graph.
+
+    Returns (filter_string_or_None, uses_filter_complex).
+    For files > 45 minutes in 'Leading & Trailing' mode, slices only the final 5 minutes
+    for reverse-silence trimming (and reverse fade-out) so RAM stays ~50 MB while trimming
+    up to 5 minutes of dead air and fading cleanly on the trimmed ending.
+    """
+    is_long_file = duration_sec is not None and duration_sec > LONG_FILE_THRESHOLD_SEC
+    use_tail_slice = (
+        silence_mode == "Leading & Trailing"
+        and is_long_file
+        and duration_sec is not None
+    )
+
+    trim_rule = "silenceremove=start_periods=1:start_duration=0.2:start_threshold=-50dB"
+    post_filters: list[str] = []
+
+    # 1. Loudness normalization (EBU R128)
+    target_i, _ = LUFS_TAGS.get(lufs_preset, (None, "nolufs"))
+    if target_i is not None:
+        post_filters.append(f"loudnorm=I={target_i}:TP=-1.5:LRA=11")
+
+    # 2. Smooth fade-in (always applied at st=0 after leading trim)
+    if fade_in_sec > 0:
+        post_filters.append(f"afade=t=in:st=0:d={fade_in_sec:.1f}")
+
+    # 3. Smooth fade-out (handled inside [tail] when use_tail_slice is active)
+    if fade_out_sec > 0 and not use_tail_slice:
+        if not is_long_file:
+            post_filters.append(
+                f"areverse,afade=t=in:st=0:d={fade_out_sec:.1f},areverse"
+            )
+        elif duration_sec is not None and duration_sec > fade_out_sec:
+            fade_start = max(0.0, duration_sec - fade_out_sec)
+            post_filters.append(
+                f"afade=t=out:st={fade_start:.2f}:d={fade_out_sec:.1f}"
+            )
+
+    if use_tail_slice:
+        tail_start = max(0.0, duration_sec - TAIL_SLICE_SEC)
+        tail_fade = f",afade=t=in:st=0:d={fade_out_sec:.1f}" if fade_out_sec > 0 else ""
+        tail_chain = (
+            f"[0:a]{trim_rule},asplit=2[b][t];"
+            f"[b]atrim=end={tail_start:.3f},asetpts=PTS-STARTPTS[body];"
+            f"[t]atrim=start={tail_start:.3f},asetpts=PTS-STARTPTS,"
+            f"areverse,{trim_rule}{tail_fade},areverse[tail];"
+            f"[body][tail]concat=n=2:v=0:a=1"
+        )
+        if post_filters:
+            tail_chain += "," + ",".join(post_filters)
+        return tail_chain, True
+
+    # Standard single-chain (-af) path
+    filters: list[str] = []
+    if silence_mode == "Leading & Trailing":
+        filters.append(f"{trim_rule},areverse,{trim_rule},areverse")
+    elif silence_mode == "All Spaces":
+        filters.append(
+            f"{trim_rule}:"
+            f"stop_periods=-1:stop_duration={max_pause_sec:.1f}:stop_threshold=-50dB"
+        )
+
+    filters.extend(post_filters)
+    return (",".join(filters) if filters else None), False
 
 def process_media_file(
     input_path: str,
@@ -303,59 +381,28 @@ def process_media_file(
         overwrite=overwrite,
     )
 
-    # Probe duration when needed (long-file silence guard, streaming fade-out, or progress %)
+    # Probe duration when needed (long-file tail-slice trim, streaming fade-out, or progress %)
     needs_duration = (
         (effective_silence_mode == "Leading & Trailing")
         or (fade_out_sec > 0)
         or (on_progress is not None)
     )
     duration_sec = _get_media_duration_sec(ffmpeg_bin, input_path) if needs_duration else None
-    is_long_file = duration_sec is not None and duration_sec > LONG_FILE_THRESHOLD_SEC
 
-    # Build audio filter chain
-    filters = []
-
-    if effective_silence_mode == "Leading & Trailing":
-        if is_long_file:
-            if on_status is not None:
-                on_status(
-                    f"Long file (>45m) detected for {os.path.basename(input_path)} — "
-                    "using memory-safe 2.0s silence trim."
-                )
-            # Zero-RAM streaming trim for >45 min files (avoids OOM on multi-hour audio)
-            filters.append(
-                "silenceremove=start_periods=1:start_duration=0.2:start_threshold=-50dB:"
-                "stop_periods=-1:stop_duration=2.0:stop_threshold=-50dB"
-            )
-        else:
-            # Exact leading & trailing dead-air removal for standard files (<= 45 min)
-            trim_rule = "silenceremove=start_periods=1:start_duration=0.2:start_threshold=-50dB"
-            filters.append(f"{trim_rule},areverse,{trim_rule},areverse")
-    elif effective_silence_mode == "All Spaces":
-        # Streaming pause truncation (0.5s–2.0s max pause) — always zero-RAM
-        filters.append(
-            f"silenceremove=start_periods=1:start_duration=0.2:start_threshold=-50dB:"
-            f"stop_periods=-1:stop_duration={max_pause_sec:.1f}:stop_threshold=-50dB"
-        )
-
-    target_i, _ = LUFS_TAGS.get(lufs_preset, (None, "nolufs"))
-    if target_i is not None:
-        filters.append(f"loudnorm=I={target_i}:TP=-1.5:LRA=11")
-
-    if fade_in_sec > 0:
-        filters.append(f"afade=t=in:st=0:d={fade_in_sec:.1f}")
-
-    if fade_out_sec > 0:
-        if duration_sec is not None and duration_sec > fade_out_sec:
-            fade_start = max(0.0, duration_sec - fade_out_sec)
-            filters.append(f"afade=t=out:st={fade_start:.2f}:d={fade_out_sec:.1f}")
-        else:
-            filters.append(f"areverse,afade=t=in:st=0:d={fade_out_sec:.1f},areverse")
+    # Build audio filter chain (uses single-pass 5-minute tail slice for >45 min files)
+    filter_chain, uses_filter_complex = build_audio_filter_chain(
+        lufs_preset=lufs_preset,
+        silence_mode=effective_silence_mode,
+        max_pause_sec=max_pause_sec,
+        fade_in_sec=fade_in_sec,
+        fade_out_sec=fade_out_sec,
+        duration_sec=duration_sec,
+    )
 
     cmd = [ffmpeg_bin, "-y", "-nostats", "-progress", "pipe:1", "-i", input_path, "-vn"]
 
-    if filters:
-        cmd.extend(["-af", ",".join(filters)])
+    if filter_chain:
+        cmd.extend(["-filter_complex" if uses_filter_complex else "-af", filter_chain])
 
     if downmix_mono:
         cmd.extend(["-ac", "1"])
@@ -408,24 +455,6 @@ def process_media_file(
         stderr_out = "".join(stderr_chunks)
 
         if cancel_event is not None and cancel_event.is_set():
-            if os.path.exists(output_path):
-                try:
-                    os.remove(output_path)
-                except OSError:
-                    pass
-            return False, "Cancelled"
-
-        if proc.returncode != 0:
-            lines = [
-                line.strip()
-                for line in (stderr_out or "").splitlines()
-                if line.strip() and "Press [q] to stop" not in line
-            ]
-            error_tail = lines[-1] if lines else "Unknown FFmpeg error"
-            return False, error_tail
-        return True, output_path
-    except Exception as exc:
-        if cancel_event is not None and cancel_event.is_set():
             _remove_incomplete_output(output_path)
             return False, "Cancelled"
 
@@ -444,7 +473,6 @@ def process_media_file(
         if cancel_event is not None and cancel_event.is_set():
             return False, "Cancelled"
         return False, str(exc)
-
 
 def _remove_incomplete_output(output_path: str) -> None:
     """Delete any zero-byte or partial output file left behind after a failed/cancelled encode."""

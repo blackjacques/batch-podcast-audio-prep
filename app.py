@@ -57,11 +57,10 @@ class ConflictDialog(ctk.CTkToplevel):
     def __init__(self, parent, colliding_names: list[str]):
         super().__init__(parent)
         self.title("Output File Already Exists")
-        self.geometry("540x290")
         self.resizable(False, False)
         self.result = "cancel"
-
         self.transient(parent)
+        parent._center_dialog(self, 520, 250)
         self.grab_set()
 
         ctk.CTkLabel(
@@ -133,7 +132,8 @@ class PodcastPrepApp(ctk.CTk, TkinterDnD.DnDWrapper):
                 self.iconphoto(True, self._mac_icon)
 
         self.file_queue = []
-        self.completed_files = {}
+        self.completed_files = set()
+
         # Maps filepath -> True (overwrite) or False (auto-number _2, _3)
         self.overwrite_mode = {}
         self.output_dir = ""
@@ -605,9 +605,9 @@ class PodcastPrepApp(ctk.CTk, TkinterDnD.DnDWrapper):
         """Display version, description, and clickable support/feedback link."""
         win = ctk.CTkToplevel(self)
         win.title("About Batch Video-to-Podcast Audio Prep")
-        win.geometry("420x265")
         win.resizable(False, False)
         win.transient(self)
+        self._center_dialog(win, 520, 250)
         win.grab_set()
 
         if sys.platform == "win32":
@@ -648,41 +648,68 @@ class PodcastPrepApp(ctk.CTk, TkinterDnD.DnDWrapper):
 
         ctk.CTkButton(win, text="OK", width=100, command=win.destroy).pack()
 
+    def _center_dialog(self, dialog: ctk.CTkToplevel, width: int, height: int):
+        """Center a modal CTkToplevel dialog over the main application window."""
+        self.update_idletasks()
+        parent_x = self.winfo_rootx()
+        parent_y = self.winfo_rooty()
+        parent_w = self.winfo_width()
+        parent_h = self.winfo_height()
+
+        x = max(0, parent_x + (parent_w - width) // 2)
+        y = max(0, parent_y + (parent_h - height) // 2)
+        dialog.geometry(f"{width}x{height}+{x}+{y}")
+
     # --- Queue Management, Drag-and-Drop & Re-Queue Handling ---
-    def _ingest_paths(self, candidate_paths: list[str], empty_error_msg: str):
-        """Filter unsupported extensions, alert if any were skipped, and queue valid media."""
-        if not candidate_paths:
-            messagebox.showinfo("No Supported Media Found", empty_error_msg)
+    def _ingest_paths(self, raw_paths: list[str], empty_warning: str):
+        """Filter, normalize, and deduplicate incoming media paths before adding to the queue."""
+        if not raw_paths:
+            messagebox.showinfo("No Media Found", empty_warning)
             return
 
-        valid_paths = [
-            p for p in candidate_paths
-            if not os.path.basename(p).startswith("._")
-            and p.lower().endswith(SUPPORTED_EXTS)
-        ]
-        skipped_paths = [p for p in candidate_paths if p not in valid_paths]
+        existing_norm = {os.path.normcase(os.path.normpath(p)) for p in self.file_queue}
+        added_count = 0
+        reset_count = 0
+        duplicate_count = 0
+        skipped_paths = []
 
-        if not valid_paths:
-            messagebox.showinfo("No Supported Media Found", empty_error_msg)
-            return
+        for raw in raw_paths:
+            if not raw.lower().endswith(SUPPORTED_EXTS):
+                skipped_paths.append(raw)
+                continue
 
-        new_count = 0
-        requeued_count = 0
+            norm_path = os.path.normpath(raw)
+            key = os.path.normcase(norm_path)
 
-        for path in valid_paths:
-            if path not in self.file_queue:
-                self.file_queue.append(path)
-                new_count += 1
-            elif path in self.completed_files:
-                self.completed_files.pop(path, None)
-                requeued_count += 1
+            if key in existing_norm:
+                # If already queued and previously completed, reset its completed flag silently
+                for queued_path in self.file_queue:
+                    if os.path.normcase(os.path.normpath(queued_path)) == key:
+                        if queued_path in self.completed_files:
+                            self.completed_files.discard(queued_path)
+                            reset_count += 1
+                        else:
+                            duplicate_count += 1
+                        break
+
+            else:
+                self.file_queue.append(norm_path)
+                existing_norm.add(key)
+                added_count += 1
 
         self._refresh_queue_display()
 
-        if new_count + requeued_count > 0:
+        if added_count + reset_count > 0:
             self.progress_bar.set(0)
-            self._set_status(
-                f"Added {new_count} new file(s), reset {requeued_count} existing file(s) to queue."
+            msg = f"Added {added_count} new file(s), reset {reset_count} existing file(s) to queue."
+            if duplicate_count > 0:
+                msg += f" ({duplicate_count} duplicate skipped)"
+            self._set_status(msg)
+        elif duplicate_count > 0 and not skipped_paths:
+            self._set_status(f"Skipped {duplicate_count} file(s) already in the queue.")
+            messagebox.showinfo(
+                "Already in Queue",
+                f"{duplicate_count} selected file(s) are already in the queue.",
             )
 
         if skipped_paths:
@@ -824,8 +851,7 @@ class PodcastPrepApp(ctk.CTk, TkinterDnD.DnDWrapper):
             )
         else:
             for idx, path in enumerate(self.file_queue, start=1):
-                tag = self.completed_files.get(path, "[Queued]")
-                self.queue_textbox.insert("end", f"{idx}. {tag} {os.path.basename(path)}   [{path}]\n")
+                self.queue_textbox.insert("end", f"{idx}. {os.path.basename(path)}   [{path}]\n")
         self.queue_textbox.configure(state="disabled")
 
     # --- Batch Execution (Background Thread) ---
@@ -952,8 +978,7 @@ class PodcastPrepApp(ctk.CTk, TkinterDnD.DnDWrapper):
             job_headline = f"Processing ({step}/{total}): {filename}"
             status_note = ["Normalizing & encoding..."]
 
-            self.after(0, self._update_queue_item_status, queue_idx, "[Processing 0%]")
-            self.after(0, self._set_status, job_headline, f"0% — {status_note[0]}")
+            self.after(0, self._update_queue_item_status, queue_idx)
 
             def _on_file_status(msg: str, headline=job_headline, note_ref=status_note):
                 note_ref[0] = msg
@@ -962,7 +987,6 @@ class PodcastPrepApp(ctk.CTk, TkinterDnD.DnDWrapper):
 
             def _on_file_progress(
                 pct: int,
-                q_idx=queue_idx,
                 base_w=completed_weight,
                 cur_w=current_weight,
                 headline=job_headline,
@@ -970,7 +994,6 @@ class PodcastPrepApp(ctk.CTk, TkinterDnD.DnDWrapper):
             ):
                 if self.cancel_event.is_set():
                     return
-                self.after(0, self._update_queue_item_status, q_idx, f"[Processing {pct}%]")
                 self.after(0, self._set_status, headline, f"{pct}% — {note_ref[0]}")
                 overall = min(0.999, (base_w + cur_w * (pct / 100.0)) / total_weight)
                 self.after(0, self.progress_bar.set, overall)
@@ -995,7 +1018,6 @@ class PodcastPrepApp(ctk.CTk, TkinterDnD.DnDWrapper):
             self.active_process = None
 
             if self.cancel_event.is_set() or info == "Cancelled":
-                self.after(0, self._update_queue_item_status, queue_idx, "[Cancelled]")
                 self.after(0, self._append_activity_log, f"⏹ Cancelled: {filename}", "info")
                 break
 
@@ -1006,8 +1028,7 @@ class PodcastPrepApp(ctk.CTk, TkinterDnD.DnDWrapper):
             if ok:
                 success_count += 1
                 out_name = os.path.basename(info)
-                self.completed_files[filepath] = "[Done]"
-                self.after(0, self._update_queue_item_status, queue_idx, "[Done]")
+                self.completed_files.add(filepath)
                 self.after(
                     0,
                     self._set_status,
@@ -1022,7 +1043,6 @@ class PodcastPrepApp(ctk.CTk, TkinterDnD.DnDWrapper):
                 )
             else:
                 errors.append(f"{filename}: {info}")
-                self.after(0, self._update_queue_item_status, queue_idx, "[Failed]")
                 self.after(
                     0,
                     self._set_status,
@@ -1145,18 +1165,10 @@ class PodcastPrepApp(ctk.CTk, TkinterDnD.DnDWrapper):
             "Do you want to continue processing the remaining files in the queue?",
         )
 
-    def _update_queue_item_status(self, active_index: int, active_tag: str):
-        self.queue_textbox.configure(state="normal")
-        self.queue_textbox.delete("1.0", "end")
-        for idx, path in enumerate(self.file_queue, start=1):
-            if idx == active_index:
-                tag = active_tag
-            else:
-                tag = self.completed_files.get(path, "[Queued]")
-            self.queue_textbox.insert("end", f"{idx}. {tag} {os.path.basename(path)}   [{path}]\n")
+    def _update_queue_item_status(self, active_index: int, active_tag: str = ""):
+        """Keep the currently processing row visible without adding status tags to the queue."""
         self.queue_textbox.see(f"{active_index}.0")
-        self.queue_textbox.configure(state="disabled")
-        self.queue_textbox.update_idletasks()
+
 
 if __name__ == "__main__":
     app = PodcastPrepApp()
