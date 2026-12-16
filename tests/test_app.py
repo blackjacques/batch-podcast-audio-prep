@@ -11,6 +11,7 @@ def _create_headless_app() -> PodcastPrepApp:
     app = PodcastPrepApp.__new__(PodcastPrepApp)
     app.file_queue = []
     app.completed_files = set()
+    app.failed_files = set()
     app.overwrite_mode = {}
     app.output_dir = ""
     app.is_processing = False
@@ -21,6 +22,10 @@ def _create_headless_app() -> PodcastPrepApp:
     app.include_subfolders_var = MagicMock(get=MagicMock(return_value=True))
     
     # Mock Tkinter widget variables and UI methods
+    app.add_files_btn = MagicMock()
+    app.add_folder_btn = MagicMock()
+    app.clear_btn = MagicMock()
+
     app.format_var = MagicMock(get=MagicMock(return_value="MP3 (320 kbps)"))
     app.lufs_var = MagicMock(get=MagicMock(return_value="Podcast (-16 LUFS)"))
     app.silence_mode_var = MagicMock()
@@ -332,13 +337,15 @@ def test_collect_folder_media_accepts_all_supported_extensions(tmp_path, ext):
     assert str(apple_double) not in found
     assert str(unsupported) not in found
 
-def test_add_files_includes_all_supported_exts_and_all_files_filter():
-    """Verify add_files passes every SUPPORTED_EXTS pattern plus an 'All Files' (*.*) filter."""
-    dummy_app = MagicMock()
-    with patch("app.filedialog.askopenfilenames", return_value=()) as mock_dialog:
-        PodcastPrepApp.add_files(dummy_app)
+    def test_add_files_includes_all_supported_exts_and_all_files_filter():
+        """Verify add_files passes every SUPPORTED_EXTS pattern plus an 'All Files' (*.*) filter."""
+        dummy_app = MagicMock()
+        dummy_app.is_processing = False
+        with patch("app.filedialog.askopenfilenames", return_value=()) as mock_dialog:
+            PodcastPrepApp.add_files(dummy_app)
 
-        mock_dialog.assert_called_once()
+            mock_dialog.assert_called_once()
+
         filetypes = mock_dialog.call_args.kwargs["filetypes"]
         labels = [label for label, _ in filetypes]
         assert "Media Files" in labels
@@ -545,3 +552,125 @@ def test_collect_folder_media_respects_include_subfolders(tmp_path):
 
     top_only = PodcastPrepApp._collect_folder_media(dummy_app, str(tmp_path), include_subfolders=False)
     assert top_only == [str(top_ep)]
+
+@patch("app.get_ffmpeg_path", return_value="ffmpeg")
+@patch("app._get_media_duration_sec", return_value=30.0)
+@patch("app.process_media_file")
+def test_failed_files_are_recorded_and_skipped_on_resume(
+    mock_process, _mock_dur, _mock_ffmpeg
+):
+    """Verify a corrupt file fails once, is added to failed_files, and is skipped if batch resumes."""
+    corrupt_file = os.path.join("media", "corrupt.mp4")
+    good_file = os.path.join("media", "good.mp4")
+
+    mock_process.side_effect = [
+        (False, "Invalid data found when processing input"),
+        (True, good_file + "_out.mp3"),
+    ]
+
+    app = _create_headless_app()
+    app.file_queue = [corrupt_file, good_file]
+    app._prompt_continue_on_error = MagicMock(return_value=True)
+    app._on_batch_complete = MagicMock()
+
+    # First run: corrupt_file fails, good_file succeeds
+    app._process_worker()
+    assert corrupt_file in app.failed_files
+    assert good_file in app.completed_files
+    assert mock_process.call_count == 2
+
+    # Second run (resume without changing settings): neither file is re-run
+    mock_process.reset_mock()
+    app._process_worker()
+    mock_process.assert_not_called()
+
+def test_failed_files_reset_on_setting_change_and_manual_readd():
+    """Verify failed_files clear when encoding settings change or when re-added to the queue."""
+    app = _create_headless_app()
+    corrupt_file = os.path.join("media", "corrupt.mp4")
+    app.file_queue = [corrupt_file]
+    app.failed_files = {corrupt_file}
+
+    # Changing a setting resets failed_files
+    app._on_settings_changed()
+    assert len(app.failed_files) == 0
+
+    # Re-adding a failed file also resets it
+    app.failed_files = {corrupt_file}
+    app._ingest_paths([corrupt_file], "No media found")
+    assert corrupt_file not in app.failed_files
+
+@patch("app.threading.Thread")
+@patch("app.os.path.exists", return_value=True)
+@patch("app.build_expected_output_path", side_effect=lambda **kw: kw["input_path"] + "_out.mp3")
+def test_start_batch_remembers_overwrite_choice_on_resume_until_settings_change(
+    _mock_expected, _mock_exists, mock_thread
+):
+    """Verify collision dialog shows once on start, skips on resume, and resets when settings change."""
+    ep1 = os.path.join("media", "ep1.mp4")
+    ep2 = os.path.join("media", "ep2.mp4")
+
+    app = _create_headless_app()
+    app.file_queue = [ep1, ep2]
+    app.overwrite_mode = {}
+    app.failed_files = set()
+    app._prompt_conflict_resolution = MagicMock(return_value="overwrite")
+
+    # 1. Initial start: both files collide -> prompts once and saves decision
+    app.start_batch()
+    app._prompt_conflict_resolution.assert_called_once()
+    assert app.overwrite_mode == {ep1: True, ep2: True}
+    assert mock_thread.call_count == 1
+
+    # Simulate user cancelling after ep1 completed, leaving ep2 pending
+    app.is_processing = False
+    app.completed_files = {ep1}
+
+    # 2. Resume start: ep2 already has a saved overwrite decision -> does NOT re-prompt
+    app._prompt_conflict_resolution.reset_mock()
+    app.start_batch()
+    app._prompt_conflict_resolution.assert_not_called()
+    assert mock_thread.call_count == 2
+
+    # 3. Changing settings clears saved overwrite_mode -> prompts again on next run
+    app.is_processing = False
+    app._on_settings_changed()
+    assert app.overwrite_mode == {}
+
+    app.start_batch()
+    app._prompt_conflict_resolution.assert_called_once()
+
+@patch("app.filedialog.askdirectory")
+@patch("app.filedialog.askopenfilenames")
+@patch("app.threading.Thread")
+@patch("app.os.path.exists", return_value=False)
+def test_queue_buttons_lock_during_batch_and_unlock_on_complete_or_cancel(
+    _mock_exists, _mock_thread, mock_ask_files, mock_ask_dir
+):
+    """Verify Add Files, Add Folder, and Clear List disable while processing and unlock afterward."""
+    ep1 = os.path.join("media", "ep1.mp4")
+
+    app = _create_headless_app()
+    app.file_queue = [ep1]
+
+    # 1. Starting a batch disables queue controls
+    app.start_batch()
+    assert app.is_processing is True
+    app.add_files_btn.configure.assert_called_with(state="disabled")
+    app.add_folder_btn.configure.assert_called_with(state="disabled")
+    app.clear_btn.configure.assert_called_with(state="disabled")
+
+    # 2. Calling add_files, add_folder, or clear_files while processing is a safe no-op
+    app.add_files()
+    app.add_folder()
+    app.clear_files()
+    mock_ask_files.assert_not_called()
+    mock_ask_dir.assert_not_called()
+    assert app.file_queue == [ep1]
+
+    # 3. Cancelling / completing re-enables queue controls so new files can be added
+    app._on_batch_complete(0, 1, [], 1.0, cancelled=True)
+    assert app.is_processing is False
+    app.add_files_btn.configure.assert_called_with(state="normal")
+    app.add_folder_btn.configure.assert_called_with(state="normal")
+    app.clear_btn.configure.assert_called_with(state="normal")

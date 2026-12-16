@@ -133,6 +133,7 @@ class PodcastPrepApp(ctk.CTk, TkinterDnD.DnDWrapper):
 
         self.file_queue = []
         self.completed_files = set()
+        self.failed_files = set()
 
         # Maps filepath -> True (overwrite) or False (auto-number _2, _3)
         self.overwrite_mode = {}
@@ -227,12 +228,11 @@ class PodcastPrepApp(ctk.CTk, TkinterDnD.DnDWrapper):
         btn_bar = ctk.CTkFrame(queue_frame, fg_color="transparent")
         btn_bar.grid(row=0, column=0, padx=12, pady=10, sticky="ew")
 
-        ctk.CTkButton(btn_bar, text="+ Add Files", width=110, command=self.add_files).pack(
-            side="left", padx=(0, 8)
-        )
-        ctk.CTkButton(btn_bar, text="+ Add Folder", width=110, command=self.add_folder).pack(
-            side="left", padx=(0, 8)
-        )
+        self.add_files_btn = ctk.CTkButton(btn_bar, text="+ Add Files", width=110, command=self.add_files)
+        self.add_files_btn.pack(side="left", padx=(0, 8))
+
+        self.add_folder_btn = ctk.CTkButton(btn_bar, text="+ Add Folder", width=110, command=self.add_folder)
+        self.add_folder_btn.pack(side="left", padx=(0, 8))
 
         self.include_subfolders_var = ctk.BooleanVar(value=True)
         ctk.CTkCheckBox(
@@ -245,14 +245,15 @@ class PodcastPrepApp(ctk.CTk, TkinterDnD.DnDWrapper):
             font=ctk.CTkFont(size=12),
         ).pack(side="left", padx=(0, 8))
 
-        ctk.CTkButton(
+        self.clear_btn = ctk.CTkButton(
             btn_bar,
             text="Clear List",
             width=90,
             fg_color="transparent",
             border_width=1,
             command=self.clear_files,
-        ).pack(side="right")
+        )
+        self.clear_btn.pack(side="right")
 
         self.queue_textbox = ctk.CTkTextbox(queue_frame, font=ctk.CTkFont(size=12))
         self.queue_textbox.grid(row=1, column=0, padx=12, pady=(0, 12), sticky="nsew")
@@ -565,16 +566,21 @@ class PodcastPrepApp(ctk.CTk, TkinterDnD.DnDWrapper):
             pass
 
     def _on_settings_changed(self, *_args):
-        """Reset completed files back to [Queued] whenever any processing parameter changes."""
-        if getattr(self, "is_processing", False) or not getattr(self, "completed_files", None):
+        """Reset completed and failed files back to the queue whenever any processing parameter changes."""
+        completed = getattr(self, "completed_files", set())
+        failed = getattr(self, "failed_files", set())
+        if getattr(self, "is_processing", False) or (not completed and not failed):
             return
 
-        count = len(self.completed_files)
-        self.completed_files.clear()
+        count = len(completed) + len(failed)
+        completed.clear()
+        failed.clear()
+        if hasattr(self, "overwrite_mode"):
+            self.overwrite_mode.clear()
         self.progress_bar.set(0)
         self._refresh_queue_display()
         self._set_status(
-            f"Settings changed — reset {count} completed file(s) to queue for reprocessing."
+            f"Settings changed — reset {count} file(s) to queue for reprocessing."
         )
 
     def _on_silence_mode_changed(self, *_args):
@@ -668,6 +674,7 @@ class PodcastPrepApp(ctk.CTk, TkinterDnD.DnDWrapper):
             return
 
         existing_norm = {os.path.normcase(os.path.normpath(p)) for p in self.file_queue}
+        failed_set = getattr(self, "failed_files", set())
         added_count = 0
         reset_count = 0
         duplicate_count = 0
@@ -682,16 +689,16 @@ class PodcastPrepApp(ctk.CTk, TkinterDnD.DnDWrapper):
             key = os.path.normcase(norm_path)
 
             if key in existing_norm:
-                # If already queued and previously completed, reset its completed flag silently
+                # If already queued and previously completed or failed, reset its flag silently
                 for queued_path in self.file_queue:
                     if os.path.normcase(os.path.normpath(queued_path)) == key:
-                        if queued_path in self.completed_files:
+                        if queued_path in self.completed_files or queued_path in failed_set:
                             self.completed_files.discard(queued_path)
+                            failed_set.discard(queued_path)
                             reset_count += 1
                         else:
                             duplicate_count += 1
                         break
-
             else:
                 self.file_queue.append(norm_path)
                 existing_norm.add(key)
@@ -701,16 +708,15 @@ class PodcastPrepApp(ctk.CTk, TkinterDnD.DnDWrapper):
 
         if added_count + reset_count > 0:
             self.progress_bar.set(0)
-            msg = f"Added {added_count} new file(s), reset {reset_count} existing file(s) to queue."
+            parts = []
+            if added_count > 0:
+                parts.append(f"Added {added_count} new file(s)")
+            if reset_count > 0:
+                parts.append(f"reset {reset_count} existing file(s)")
+            msg = ", ".join(parts) + " to queue."
             if duplicate_count > 0:
                 msg += f" ({duplicate_count} duplicate skipped)"
             self._set_status(msg)
-        elif duplicate_count > 0 and not skipped_paths:
-            self._set_status(f"Skipped {duplicate_count} file(s) already in the queue.")
-            messagebox.showinfo(
-                "Already in Queue",
-                f"{duplicate_count} selected file(s) are already in the queue.",
-            )
 
         if skipped_paths:
             preview = "\n".join(f"• {os.path.basename(p)}" for p in skipped_paths[:8])
@@ -761,6 +767,8 @@ class PodcastPrepApp(ctk.CTk, TkinterDnD.DnDWrapper):
         )
 
     def add_files(self):
+        if self.is_processing: return
+
         media_patterns = " ".join(f"*{ext}" for ext in SUPPORTED_EXTS)
         initial_dir = getattr(self, "last_source_dir", "") or os.path.expanduser("~")
         if not os.path.isdir(initial_dir):
@@ -782,6 +790,8 @@ class PodcastPrepApp(ctk.CTk, TkinterDnD.DnDWrapper):
             )
 
     def add_folder(self):
+        if self.is_processing: return
+
         initial_dir = getattr(self, "last_source_dir", "") or os.path.expanduser("~")
         if not os.path.isdir(initial_dir):
             initial_dir = os.path.expanduser("~")
@@ -805,6 +815,7 @@ class PodcastPrepApp(ctk.CTk, TkinterDnD.DnDWrapper):
         if not self.is_processing:
             self.file_queue.clear()
             self.completed_files.clear()
+            self.failed_files.clear()
             self._refresh_queue_display()
             self.progress_bar.set(0)
             self.status_label.configure(text="Ready")
@@ -864,17 +875,21 @@ class PodcastPrepApp(ctk.CTk, TkinterDnD.DnDWrapper):
         if not self.file_queue or self.is_processing:
             return
 
-        pending_paths = [p for p in self.file_queue if p not in self.completed_files]
+        pending_paths = [
+            p for p in self.file_queue
+            if p not in self.completed_files and p not in self.failed_files
+        ]
         if not pending_paths:
             self._on_batch_complete(0, 0, [], 0.0)
             return
 
-        # Check if any pending output file already exists on disk with current settings
+        # Only check for collisions on files without a saved overwrite decision for this batch
+        undecided_paths = [p for p in pending_paths if p not in self.overwrite_mode]
         silence_mode = self.silence_mode_var.get()
         max_pause_sec = float(self.max_pause_var.get().rstrip("s"))
 
         colliding_names = []
-        for path in pending_paths:
+        for path in undecided_paths:
             expected_out = build_expected_output_path(
                 input_path=path,
                 output_dir=self.output_dir,
@@ -897,12 +912,15 @@ class PodcastPrepApp(ctk.CTk, TkinterDnD.DnDWrapper):
                 return
             overwrite_choice = action == "overwrite"
 
-        for path in pending_paths:
+        for path in undecided_paths:
             self.overwrite_mode[path] = overwrite_choice
 
         self.is_processing = True
         self.cancel_event.clear()
         self.active_process = None
+        self.add_files_btn.configure(state="disabled")
+        self.add_folder_btn.configure(state="disabled")
+        self.clear_btn.configure(state="disabled")
         self.start_btn.configure(
             state="normal",
             text="Cancel Batch",
@@ -937,9 +955,8 @@ class PodcastPrepApp(ctk.CTk, TkinterDnD.DnDWrapper):
         pending = [
             (idx, path)
             for idx, path in enumerate(self.file_queue, start=1)
-            if path not in self.completed_files
+            if path not in self.completed_files and path not in self.failed_files
         ]
-
         if not pending:
             self.after(0, self._on_batch_complete, 0, 0, [], 0.0)
             return
@@ -979,6 +996,7 @@ class PodcastPrepApp(ctk.CTk, TkinterDnD.DnDWrapper):
             status_note = ["Normalizing & encoding..."]
 
             self.after(0, self._update_queue_item_status, queue_idx)
+            self.after(0, self._set_status, job_headline, "0% — Analyzing & buffering audio...")
 
             def _on_file_status(msg: str, headline=job_headline, note_ref=status_note):
                 note_ref[0] = msg
@@ -994,7 +1012,12 @@ class PodcastPrepApp(ctk.CTk, TkinterDnD.DnDWrapper):
             ):
                 if self.cancel_event.is_set():
                     return
-                self.after(0, self._set_status, headline, f"{pct}% — {note_ref[0]}")
+                detail = (
+                    "0% — Analyzing & buffering audio..."
+                    if pct == 0
+                    else f"{pct}% — {note_ref[0]}"
+                )
+                self.after(0, self._set_status, headline, detail)
                 overall = min(0.999, (base_w + cur_w * (pct / 100.0)) / total_weight)
                 self.after(0, self.progress_bar.set, overall)
 
@@ -1033,7 +1056,7 @@ class PodcastPrepApp(ctk.CTk, TkinterDnD.DnDWrapper):
                     0,
                     self._set_status,
                     f"Completed ({step}/{total}): {filename}",
-                    f"100% — Saved {out_name} ({elapsed_str})",
+                    f"100% — Saved ({elapsed_str})",
                 )
                 self.after(
                     0,
@@ -1041,8 +1064,12 @@ class PodcastPrepApp(ctk.CTk, TkinterDnD.DnDWrapper):
                     f"✓ {filename} → {out_name} ({elapsed_str})",
                     "success",
                 )
+                self.after(0, self.progress_bar.set, completed_weight / total_weight)
+                if step < total and not self.cancel_event.is_set():
+                    time.sleep(0.85)
             else:
                 errors.append(f"{filename}: {info}")
+                self.failed_files.add(filepath)
                 self.after(
                     0,
                     self._set_status,
@@ -1109,6 +1136,9 @@ class PodcastPrepApp(ctk.CTk, TkinterDnD.DnDWrapper):
             hover_color=self.default_btn_hover,
             command=self.start_batch,
         )
+        self.add_files_btn.configure(state="normal")
+        self.add_folder_btn.configure(state="normal")
+        self.clear_btn.configure(state="normal")
 
         if cancelled:
             self._set_status(
