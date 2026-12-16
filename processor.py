@@ -251,10 +251,6 @@ def build_expected_output_path(
     )
     return os.path.join(target_folder, f"{base_name}{settings_tag}{ext}")
 
-LONG_FILE_THRESHOLD_SEC = 2700  # 45 minutes
-TAIL_SLICE_SEC = 300.0          # Last 5 minutes (~50 MB RAM max for areverse)
-
-
 def build_audio_filter_chain(
     lufs_preset: str,
     silence_mode: str = "Leading & Trailing",
