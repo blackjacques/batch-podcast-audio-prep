@@ -116,14 +116,22 @@ def test_ingest_paths_silently_resets_completed_files_without_popup():
         app._ingest_paths([ep1], "No media found")
 
 @patch("app.messagebox.showinfo")
-def test_ingest_paths_empty_shows_info_popup(mock_info):
-    """Passing an empty candidate list triggers the informational popup."""
+def test_ingest_paths_silently_resets_completed_files_without_popup(mock_info):
+    """Re-adding an already-completed file resets its completed status silently so settings can be changed."""
     app = _create_headless_app()
-    app._ingest_paths([], "No supported files in folder.")
+    ep1 = os.path.join("Videos", "ep1.mp4")
+    app.file_queue = [ep1]
+    app.completed_files = {ep1}
 
-    mock_info.assert_called_once()
-    assert app.file_queue == []
+    app._ingest_paths([ep1], "No media found")
 
+    assert ep1 not in app.completed_files
+    assert app.file_queue == [ep1]
+    mock_info.assert_not_called()
+    app.status_job_label.configure.assert_called_with(
+        text="reset 1 existing file(s) to queue.",
+        text_color="white",
+    )
 
 # ---------------------------------------------------------------------------
 # 3. Pre-Batch Disk Collision & Custom Modal Dialog Tests (start_batch)
@@ -233,17 +241,20 @@ def test_process_worker_passes_rounded_fade_durations(mock_process):
     assert kwargs["fade_out_sec"] == 2.6
 
 def test_clear_files_resets_all_tracking():
-    """Verify clear_files wipes file_queue, completed_files, and overwrite_mode."""
+    """Verify clear_files wipes file_queue, completed_files, failed_files, and overwrite_mode."""
     app = _create_headless_app()
-    ep1 = r"C:\Videos\ep1.mp4"
-    app.file_queue = [ep1]
-    app.completed_files = {ep1: "[Done in 2.5s]"}
+    ep1 = os.path.join("Videos", "ep1.mp4")
+    ep2 = os.path.join("Videos", "corrupt.mp4")
+    app.file_queue = [ep1, ep2]
+    app.completed_files = {ep1}
+    app.failed_files = {ep2}
     app.overwrite_mode = {ep1: False}
 
     app.clear_files()
 
     assert app.file_queue == []
-    assert app.completed_files == {}
+    assert app.completed_files == set()
+    assert app.failed_files == set()
     assert app.overwrite_mode == {}
     app.progress_bar.set.assert_called_with(0)
 
@@ -337,24 +348,24 @@ def test_collect_folder_media_accepts_all_supported_extensions(tmp_path, ext):
     assert str(apple_double) not in found
     assert str(unsupported) not in found
 
-    def test_add_files_includes_all_supported_exts_and_all_files_filter():
-        """Verify add_files passes every SUPPORTED_EXTS pattern plus an 'All Files' (*.*) filter."""
-        dummy_app = MagicMock()
-        dummy_app.is_processing = False
-        with patch("app.filedialog.askopenfilenames", return_value=()) as mock_dialog:
-            PodcastPrepApp.add_files(dummy_app)
+def test_add_files_includes_all_supported_exts_and_all_files_filter():
+    """Verify add_files passes every SUPPORTED_EXTS pattern plus an 'All Files' (*.*) filter."""
+    dummy_app = MagicMock()
+    dummy_app.is_processing = False
+    with patch("app.filedialog.askopenfilenames", return_value=()) as mock_dialog:
+        PodcastPrepApp.add_files(dummy_app)
 
-            mock_dialog.assert_called_once()
+        mock_dialog.assert_called_once()
 
-        filetypes = mock_dialog.call_args.kwargs["filetypes"]
-        labels = [label for label, _ in filetypes]
-        assert "Media Files" in labels
-        assert "All Files" in labels
+    filetypes = mock_dialog.call_args.kwargs["filetypes"]
+    labels = [label for label, _ in filetypes]
+    assert "Media Files" in labels
+    assert "All Files" in labels
 
-        media_patterns = dict(filetypes)["Media Files"]
-        for ext in SUPPORTED_EXTS:
-            assert f"*{ext}" in media_patterns
-        assert dict(filetypes)["All Files"] == "*.*"
+    media_patterns = dict(filetypes)["Media Files"]
+    for ext in SUPPORTED_EXTS:
+        assert f"*{ext}" in media_patterns
+    assert dict(filetypes)["All Files"] == "*.*"
 
 def test_ingest_paths_filters_unsupported_and_shows_warning():
     """Verify _ingest_paths queues supported files and warns when unsupported files are skipped."""
@@ -674,3 +685,48 @@ def test_queue_buttons_lock_during_batch_and_unlock_on_complete_or_cancel(
     app.add_files_btn.configure.assert_called_with(state="normal")
     app.add_folder_btn.configure.assert_called_with(state="normal")
     app.clear_btn.configure.assert_called_with(state="normal")
+
+@patch("app.messagebox.showinfo")
+def test_ingest_paths_duplicates_only_shows_already_in_queue_popup(mock_info):
+    """Adding or dropping only pending duplicate files shows the 'Already in Queue' info popup."""
+    app = _create_headless_app()
+    ep1 = os.path.join("media", "ep1.mp4")
+    ep2 = os.path.join("media", "ep2.mp4")
+    app.file_queue = [ep1, ep2]
+
+    app._ingest_paths([ep1, ep2], "No media found.")
+
+    assert app.file_queue == [ep1, ep2]
+    mock_info.assert_called_once_with(
+        "Already in Queue",
+        "2 selected file(s) are already in the queue.",
+    )
+    app.status_job_label.configure.assert_called_with(
+        text="Skipped 2 file(s) already in the queue.",
+        text_color="white",
+    )
+
+
+@patch("app.messagebox.showinfo")
+def test_ingest_paths_status_wording_for_new_and_mixed_duplicates(mock_info):
+    """Verify clean status wording when adding new files alone vs. mixed with duplicates."""
+    app = _create_headless_app()
+    ep1 = os.path.join("media", "ep1.mp4")
+    ep2 = os.path.join("media", "ep2.mp4")
+
+    # 1. Pure new file -> omits 'reset 0 existing file(s)'
+    app._ingest_paths([ep1], "No media found.")
+    mock_info.assert_not_called()
+    app.status_job_label.configure.assert_called_with(
+        text="Added 1 new file(s) to queue.",
+        text_color="white",
+    )
+
+    # 2. Mix of 1 duplicate + 1 new -> adds new file and notes duplicate without popup
+    app._ingest_paths([ep1, ep2], "No media found.")
+    mock_info.assert_not_called()
+    assert app.file_queue == [ep1, ep2]
+    app.status_job_label.configure.assert_called_with(
+        text="Added 1 new file(s) to queue. (1 duplicate skipped)",
+        text_color="white",
+    )

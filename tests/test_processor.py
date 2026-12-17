@@ -482,6 +482,33 @@ def test_process_media_file_leading_trailing_long_file_uses_tail_slice(mock_dur,
     assert "areverse,silenceremove=start_periods=1:start_duration=0.2:start_threshold=-50dB,areverse" in fc
     assert "concat=n=2:v=0:a=1" in fc
 
+@patch("processor.subprocess.Popen")
+@patch("processor._get_media_duration_sec", return_value=3600.0)  # 60 min (> 45 min)
+def test_process_media_file_long_file_tail_slice_with_fade_out(_mock_dur, mock_popen):
+    """Verify >45 min files apply fade-out inside the reversed [tail] branch after trailing trim."""
+    mock_popen.return_value = _mock_popen_proc(returncode=0, stderr="")
+
+    ok, out_path = process_media_file(
+        input_path=os.path.join("Videos", "long_podcast.mp4"),
+        output_dir="",
+        output_format="MP3 (320 kbps)",
+        lufs_preset="Podcast (-16 LUFS)",
+        downmix_mono=True,
+        silence_mode="Leading & Trailing",
+        fade_in_sec=1.0,
+        fade_out_sec=2.0,
+    )
+
+    assert ok is True
+    assert out_path.endswith("_mp3_320k_16lufs_mono_trimmed_fi1.0s_fo2.0s.mp3")
+
+    cmd = mock_popen.call_args[0][0]
+    fc = cmd[cmd.index("-filter_complex") + 1]
+    assert (
+        "areverse,silenceremove=start_periods=1:start_duration=0.2:start_threshold=-50dB,"
+        "afade=t=in:st=0:d=2.0,areverse[tail]"
+    ) in fc
+    assert "loudnorm=I=-16:TP=-1.5:LRA=11,afade=t=in:st=0:d=1.0" in fc
 
 @patch("processor.subprocess.Popen")
 def test_process_media_file_all_spaces_custom_pause(mock_popen):
@@ -526,35 +553,35 @@ def test_process_media_file_silence_mode_off(mock_popen):
     assert "-af" not in cmd
 
 
-    def test_process_media_file_deletes_zero_byte_output_on_failure(self, monkeypatch, tmp_path):
-        """Verify any 0-byte (or partial) output file is deleted when FFmpeg exits non-zero."""
-        src = tmp_path / "corrupt.mp4"
-        src.write_bytes(b"not a valid media stream")
+def test_process_media_file_deletes_zero_byte_output_on_failure(monkeypatch, tmp_path):
+    """Verify any 0-byte (or partial) output file is deleted when FFmpeg exits non-zero."""
+    src = tmp_path / "corrupt.mp4"
+    src.write_bytes(b"not a valid media stream")
 
-        monkeypatch.setattr("processor.get_ffmpeg_path", lambda: "ffmpeg")
-        monkeypatch.setattr(
-            "processor._resolve_format_and_codec",
-            lambda *_args, **_kwargs: (".mp3", "320k", ["-b:a", "320k"]),
-        )
+    monkeypatch.setattr("processor.get_ffmpeg_path", lambda: "ffmpeg")
+    monkeypatch.setattr(
+        "processor._resolve_format_and_codec",
+        lambda *_args, **_kwargs: (".mp3", "320k", ["-b:a", "320k"]),
+    )
 
-        def fake_popen(cmd, **_kwargs):
-            out_file = cmd[-1]
-            # Simulate FFmpeg creating an empty 0-byte file before failing
-            with open(out_file, "wb"):
-                pass
-            return _mock_popen_proc(returncode=1, stderr="Invalid data found when processing input")
+    def fake_popen(cmd, **_kwargs):
+        out_file = cmd[-1]
+        # Simulate FFmpeg creating an empty 0-byte file before failing
+        with open(out_file, "wb"):
+            pass
+        return _mock_popen_proc(returncode=1, stderr="Invalid data found when processing input")
 
-        monkeypatch.setattr("subprocess.Popen", fake_popen)
+    monkeypatch.setattr("subprocess.Popen", fake_popen)
 
-        ok, msg = process_media_file(
-            input_path=str(src),
-            output_dir=str(tmp_path),
-            output_format="MP3 (320 kbps)",
-            lufs_preset="Podcast (-16 LUFS)",
-            silence_mode="Off",
-        )
+    ok, msg = process_media_file(
+        input_path=str(src),
+        output_dir=str(tmp_path),
+        output_format="MP3 (320 kbps)",
+        lufs_preset="Podcast (-16 LUFS)",
+        silence_mode="Off",
+    )
 
-        expected_out = tmp_path / "corrupt_mp3_320k_16lufs_mono.mp3"
-        assert ok is False
-        assert "Invalid data found" in msg
-        assert not expected_out.exists()
+    expected_out = tmp_path / "corrupt_mp3_320k_16lufs_mono.mp3"
+    assert ok is False
+    assert "Invalid data found" in msg
+    assert not expected_out.exists()

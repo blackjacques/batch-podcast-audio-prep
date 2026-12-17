@@ -717,6 +717,12 @@ class PodcastPrepApp(ctk.CTk, TkinterDnD.DnDWrapper):
             if duplicate_count > 0:
                 msg += f" ({duplicate_count} duplicate skipped)"
             self._set_status(msg)
+        elif duplicate_count > 0 and not skipped_paths:
+            self._set_status(f"Skipped {duplicate_count} file(s) already in the queue.")
+            messagebox.showinfo(
+                "Already in Queue",
+                f"{duplicate_count} selected file(s) are already in the queue.",
+            )
 
         if skipped_paths:
             preview = "\n".join(f"• {os.path.basename(p)}" for p in skipped_paths[:8])
