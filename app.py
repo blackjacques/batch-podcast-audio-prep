@@ -152,6 +152,29 @@ class PodcastPrepApp(ctk.CTk, TkinterDnD.DnDWrapper):
 
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
+    def _set_controls_state(self, state: str):
+        """Enable or disable queue and settings controls during active batch runs."""
+        for widget in (
+            self.add_files_btn,
+            self.add_folder_btn,
+            self.clear_btn,
+            self.format_menu,
+            self.lufs_menu,
+            self.silence_mode_menu,
+            self.fade_in_slider,
+            self.fade_out_slider,
+            self.mono_cb,
+            self.out_dir_btn,
+            self.reset_out_btn,
+        ):
+            widget.configure(state=state)
+
+        if state == "disabled":
+            self.max_pause_menu.configure(state="disabled")
+        else:
+            is_all_spaces = self.silence_mode_var.get() == "All Spaces"
+            self.max_pause_menu.configure(state="normal" if is_all_spaces else "disabled")
+
     def _on_close(self):
         """Confirm before closing if a batch is actively running, save settings, and terminate FFmpeg."""
         if self.is_processing:
@@ -277,7 +300,7 @@ class PodcastPrepApp(ctk.CTk, TkinterDnD.DnDWrapper):
             anchor="w", pady=(0, 6)
         )
         self.format_var = ctk.StringVar(value="MP3 (Match Source Bitrate)")
-        ctk.CTkOptionMenu(
+        self.format_menu = ctk.CTkOptionMenu(
             format_frame,
             variable=self.format_var,
             values=[
@@ -287,7 +310,8 @@ class PodcastPrepApp(ctk.CTk, TkinterDnD.DnDWrapper):
                 "WAV (Lossless)",
                 "FLAC (Lossless)",
             ],
-        ).pack(anchor="w", fill="x")
+        )
+        self.format_menu.pack(anchor="w", fill="x")
 
         # Row 0, Column 1: Loudness Target
         loudness_frame = ctk.CTkFrame(settings_frame, fg_color="transparent")
@@ -297,7 +321,7 @@ class PodcastPrepApp(ctk.CTk, TkinterDnD.DnDWrapper):
             anchor="w", pady=(0, 6)
         )
         self.lufs_var = ctk.StringVar(value="Podcast (-16 LUFS)")
-        ctk.CTkOptionMenu(
+        self.lufs_menu = ctk.CTkOptionMenu(
             loudness_frame,
             variable=self.lufs_var,
             values=[
@@ -306,7 +330,8 @@ class PodcastPrepApp(ctk.CTk, TkinterDnD.DnDWrapper):
                 "Audiobook / Broadcast (-23 LUFS)",
                 "No Normalization",
             ],
-        ).pack(anchor="w", fill="x")
+        )
+        self.lufs_menu.pack(anchor="w", fill="x")
 
         # Row 0, Column 2: Silence Removal & Conditional Max Pause
         silence_frame = ctk.CTkFrame(settings_frame, fg_color="transparent")
@@ -316,11 +341,12 @@ class PodcastPrepApp(ctk.CTk, TkinterDnD.DnDWrapper):
             anchor="w", pady=(0, 6)
         )
         self.silence_mode_var = ctk.StringVar(value="Leading & Trailing")
-        ctk.CTkOptionMenu(
+        self.silence_mode_menu = ctk.CTkOptionMenu(
             silence_frame,
             variable=self.silence_mode_var,
             values=["Leading & Trailing", "All Spaces", "Off"],
-        ).pack(anchor="w", fill="x")
+        )
+        self.silence_mode_menu.pack(anchor="w", fill="x")
 
         pause_row = ctk.CTkFrame(silence_frame, fg_color="transparent")
         pause_row.pack(anchor="w", fill="x", pady=(6, 0))
@@ -379,34 +405,37 @@ class PodcastPrepApp(ctk.CTk, TkinterDnD.DnDWrapper):
 
         # Row 1, Column 2: Downmix to Mono Checkbox
         self.mono_var = ctk.BooleanVar(value=True)
-        ctk.CTkCheckBox(
+        self.mono_cb = ctk.CTkCheckBox(
             settings_frame,
             text="Downmix to Mono (Spoken Word)",
             variable=self.mono_var,
-        ).grid(row=1, column=2, padx=15, pady=(6, 12), sticky="w")
+        )
+        self.mono_cb.grid(row=1, column=2, padx=15, pady=(6, 12), sticky="w")
 
         # Row 2: Output Folder Row
         out_frame = ctk.CTkFrame(settings_frame, fg_color="transparent")
         out_frame.grid(row=2, column=0, columnspan=3, padx=15, pady=(4, 12), sticky="ew")
         out_frame.grid_columnconfigure(1, weight=1)
 
-        ctk.CTkButton(
+        self.out_dir_btn = ctk.CTkButton(
             out_frame, text="Output Folder...", width=130, command=self.select_output_dir
-        ).grid(row=0, column=0, padx=(0, 10))
+        )
+        self.out_dir_btn.grid(row=0, column=0, padx=(0, 10))
 
         self.out_label = ctk.CTkLabel(
             out_frame, text="Same as source folder (appends processing settings)", text_color="gray70"
         )
         self.out_label.grid(row=0, column=1, sticky="w")
 
-        ctk.CTkButton(
+        self.reset_out_btn = ctk.CTkButton(
             out_frame,
             text="Reset",
             width=65,
             fg_color="transparent",
             border_width=1,
             command=self.reset_output_dir,
-        ).grid(row=0, column=2, padx=(10, 0), sticky="e")
+        )
+        self.reset_out_btn.grid(row=0, column=2, padx=(10, 0), sticky="e")
 
         # --- Footer & Progress (HandBrake-style 2-line status + compact scrollable activity log) ---
         footer_frame = ctk.CTkFrame(self, fg_color="transparent")
@@ -924,9 +953,7 @@ class PodcastPrepApp(ctk.CTk, TkinterDnD.DnDWrapper):
         self.is_processing = True
         self.cancel_event.clear()
         self.active_process = None
-        self.add_files_btn.configure(state="disabled")
-        self.add_folder_btn.configure(state="disabled")
-        self.clear_btn.configure(state="disabled")
+        self._set_controls_state("disabled")
         self.start_btn.configure(
             state="normal",
             text="Cancel Batch",
@@ -1142,9 +1169,7 @@ class PodcastPrepApp(ctk.CTk, TkinterDnD.DnDWrapper):
             hover_color=self.default_btn_hover,
             command=self.start_batch,
         )
-        self.add_files_btn.configure(state="normal")
-        self.add_folder_btn.configure(state="normal")
-        self.clear_btn.configure(state="normal")
+        self._set_controls_state("normal")
 
         if cancelled:
             self._set_status(

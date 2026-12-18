@@ -21,10 +21,20 @@ def _create_headless_app() -> PodcastPrepApp:
     app.default_btn_hover = "#144870"
     app.include_subfolders_var = MagicMock(get=MagicMock(return_value=True))
     
-    # Mock Tkinter widget variables and UI methods
+    # Mock Tkinter widget variables and UI controls
     app.add_files_btn = MagicMock()
     app.add_folder_btn = MagicMock()
     app.clear_btn = MagicMock()
+
+    app.format_menu = MagicMock()
+    app.lufs_menu = MagicMock()
+    app.silence_mode_menu = MagicMock()
+    app.max_pause_menu = MagicMock()
+    app.fade_in_slider = MagicMock()
+    app.fade_out_slider = MagicMock()
+    app.mono_cb = MagicMock()
+    app.out_dir_btn = MagicMock()
+    app.reset_out_btn = MagicMock()
 
     app.format_var = MagicMock(get=MagicMock(return_value="MP3 (320 kbps)"))
     app.lufs_var = MagicMock(get=MagicMock(return_value="Podcast (-16 LUFS)"))
@@ -655,21 +665,34 @@ def test_start_batch_remembers_overwrite_choice_on_resume_until_settings_change(
 @patch("app.filedialog.askopenfilenames")
 @patch("app.threading.Thread")
 @patch("app.os.path.exists", return_value=False)
-def test_queue_buttons_lock_during_batch_and_unlock_on_complete_or_cancel(
+def test_queue_and_settings_controls_lock_during_batch_and_unlock_after(
     _mock_exists, _mock_thread, mock_ask_files, mock_ask_dir
 ):
-    """Verify Add Files, Add Folder, and Clear List disable while processing and unlock afterward."""
+    """Verify queue and settings controls disable while processing and restore properly afterward."""
     ep1 = os.path.join("media", "ep1.mp4")
 
     app = _create_headless_app()
     app.file_queue = [ep1]
+    app.silence_mode_var.get.return_value = "All Spaces"
 
-    # 1. Starting a batch disables queue controls
+    # 1. Starting a batch disables queue and settings controls
     app.start_batch()
     assert app.is_processing is True
-    app.add_files_btn.configure.assert_called_with(state="disabled")
-    app.add_folder_btn.configure.assert_called_with(state="disabled")
-    app.clear_btn.configure.assert_called_with(state="disabled")
+    for ctrl in (
+        app.add_files_btn,
+        app.add_folder_btn,
+        app.clear_btn,
+        app.format_menu,
+        app.lufs_menu,
+        app.silence_mode_menu,
+        app.max_pause_menu,
+        app.fade_in_slider,
+        app.fade_out_slider,
+        app.mono_cb,
+        app.out_dir_btn,
+        app.reset_out_btn,
+    ):
+        ctrl.configure.assert_called_with(state="disabled")
 
     # 2. Calling add_files, add_folder, or clear_files while processing is a safe no-op
     app.add_files()
@@ -679,12 +702,24 @@ def test_queue_buttons_lock_during_batch_and_unlock_on_complete_or_cancel(
     mock_ask_dir.assert_not_called()
     assert app.file_queue == [ep1]
 
-    # 3. Cancelling / completing re-enables queue controls so new files can be added
+    # 3. Cancelling / completing re-enables controls and keeps max_pause_menu enabled for 'All Spaces'
     app._on_batch_complete(0, 1, [], 1.0, cancelled=True)
     assert app.is_processing is False
-    app.add_files_btn.configure.assert_called_with(state="normal")
-    app.add_folder_btn.configure.assert_called_with(state="normal")
-    app.clear_btn.configure.assert_called_with(state="normal")
+    for ctrl in (
+        app.add_files_btn,
+        app.add_folder_btn,
+        app.clear_btn,
+        app.format_menu,
+        app.lufs_menu,
+        app.silence_mode_menu,
+        app.max_pause_menu,
+        app.fade_in_slider,
+        app.fade_out_slider,
+        app.mono_cb,
+        app.out_dir_btn,
+        app.reset_out_btn,
+    ):
+        ctrl.configure.assert_called_with(state="normal")
 
 @patch("app.messagebox.showinfo")
 def test_ingest_paths_duplicates_only_shows_already_in_queue_popup(mock_info):
