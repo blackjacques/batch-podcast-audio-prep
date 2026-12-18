@@ -42,6 +42,13 @@ jobs:
             --collect-all "tkinterdnd2" \
             app.py
 
+      - name: Capture macOS UI screenshot
+        run: |
+          open "dist/Batch Video-to-Podcast Audio Prep.app"
+          sleep 5
+          screencapture -x "dist/macos_screenshot.png"
+          pkill -f "Batch Video-to-Podcast Audio Prep" || true
+
       - name: Create distributable ZIP
         run: |
           cd dist
@@ -52,3 +59,10 @@ jobs:
         with:
           name: Batch-Video-to-Podcast-Audio-Prep-macOS
           path: dist/Batch-Video-to-Podcast-Audio-Prep-v1.1.0-macOS.zip
+
+      - name: Upload macOS screenshot artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-ui-screenshot
+          path: dist/macos_screenshot.png
+
